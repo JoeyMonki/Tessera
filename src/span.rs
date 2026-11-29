@@ -57,8 +57,26 @@ impl SourceFile {
         }
     }
 
+    fn snap_char_boundary_floor(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.source.len());
+        while idx > 0 && !self.source.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    /// Advance by one full UTF-8 character from `offset` (clamped to `source.len()`).
+    pub fn next_char_boundary(&self, offset: usize) -> usize {
+        let start = self.snap_char_boundary_floor(offset);
+        if let Some(ch) = self.source[start..].chars().next() {
+            (start + ch.len_utf8()).min(self.source.len())
+        } else {
+            self.source.len()
+        }
+    }
+
     pub fn line_col(&self, offset: usize) -> LineCol {
-        let clamped = offset.min(self.source.len());
+        let clamped = self.snap_char_boundary_floor(offset);
         let line_idx = match self.line_starts.binary_search(&clamped) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
@@ -69,6 +87,18 @@ impl SourceFile {
             line: line_idx + 1,
             col,
         }
+    }
+
+    /// 0-based `(line, utf16_character)` position per LSP 3.17 specification.
+    pub fn line_col_utf16(&self, offset: usize) -> (usize, usize) {
+        let clamped = self.snap_char_boundary_floor(offset);
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line_idx];
+        let utf16_col = self.source[line_start..clamped].encode_utf16().count();
+        (line_idx, utf16_col)
     }
 
     pub fn line_text(&self, line_1based: usize) -> &str {
@@ -85,8 +115,8 @@ impl SourceFile {
     }
 
     pub fn slice(&self, span: Span) -> &str {
-        let s = span.start.min(self.source.len());
-        let e = span.end.min(self.source.len()).max(s);
+        let s = self.snap_char_boundary_floor(span.start);
+        let e = self.snap_char_boundary_floor(span.end).max(s);
         &self.source[s..e]
     }
 }

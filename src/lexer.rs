@@ -103,6 +103,7 @@ impl<'a> Lexer<'a> {
                     return;
                 }
                 b'\\' => {
+                    let esc_start = self.pos;
                     self.pos += 1;
                     match self.advance() {
                         Some(b'n') => value.push('\n'),
@@ -111,10 +112,18 @@ impl<'a> Lexer<'a> {
                         Some(b'"') => value.push('"'),
                         Some(b'\\') => value.push('\\'),
                         Some(other) => {
+                            if other >= 0x80 {
+                                while self.pos < self.bytes.len()
+                                    && (self.bytes[self.pos] & 0xC0) == 0x80
+                                {
+                                    self.pos += 1;
+                                }
+                            }
+                            let raw_esc = &self.source[esc_start..self.pos];
                             self.diagnostics.push(Diagnostic::error(
                                 "E0101_SYNTAX",
-                                Span::new(self.pos.saturating_sub(2), self.pos),
-                                format!("Unknown escape sequence `\\{}`.", other as char),
+                                Span::new(esc_start, self.pos),
+                                format!("Unknown escape sequence `{}`.", raw_esc),
                             ));
                         }
                         None => break,

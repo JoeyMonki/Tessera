@@ -188,22 +188,19 @@ impl LspServer {
             .diagnostics
             .iter()
             .map(|d| {
-                let s = outcome.source.line_col(d.span.start);
-                let e = outcome.source.line_col(d.span.end.max(d.span.start + 1));
+                let (sl, sc) = outcome.source.line_col_utf16(d.span.start);
+                let end_byte = if d.span.end > d.span.start {
+                    d.span.end
+                } else {
+                    outcome.source.next_char_boundary(d.span.start)
+                };
+                let (el, ec) = outcome.source.line_col_utf16(end_byte);
                 let mut msg = d.message.clone();
                 if let Some(fix) = &d.suggested_fix {
                     msg.push_str(&format!("\nSuggested fix: {}", fix));
                 }
                 JsonValue::obj(vec![
-                    (
-                        "range",
-                        lsp_range(
-                            s.line.saturating_sub(1),
-                            s.col.saturating_sub(1),
-                            e.line.saturating_sub(1),
-                            e.col.saturating_sub(1),
-                        ),
-                    ),
+                    ("range", lsp_range(sl, sc, el, ec)),
                     (
                         "severity",
                         JsonValue::Int(match d.severity {
@@ -266,19 +263,11 @@ impl LspServer {
         let outcome = check_source(uri, text);
         if let Some(m) = &outcome.module {
             if let Some(tile) = m.tiles.iter().find(|t| t.name() == word) {
-                let s = outcome.source.line_col(tile.span.start);
-                let e = outcome.source.line_col(tile.span.end);
+                let (sl, sc) = outcome.source.line_col_utf16(tile.span.start);
+                let (el, ec) = outcome.source.line_col_utf16(tile.span.end);
                 return Some(JsonValue::obj(vec![
                     ("uri", JsonValue::String(uri.to_string())),
-                    (
-                        "range",
-                        lsp_range(
-                            s.line.saturating_sub(1),
-                            s.col.saturating_sub(1),
-                            e.line.saturating_sub(1),
-                            e.col.saturating_sub(1),
-                        ),
-                    ),
+                    ("range", lsp_range(sl, sc, el, ec)),
                 ]));
             }
         }
@@ -286,19 +275,11 @@ impl LspServer {
         if let Some(root) = &self.workspace_root {
             if let Ok(proj) = Project::load(root) {
                 if let Some((lm, tile)) = proj.find_tile(&word) {
-                    let s = lm.source.line_col(tile.span.start);
-                    let e = lm.source.line_col(tile.span.end);
+                    let (sl, sc) = lm.source.line_col_utf16(tile.span.start);
+                    let (el, ec) = lm.source.line_col_utf16(tile.span.end);
                     return Some(JsonValue::obj(vec![
                         ("uri", JsonValue::String(path_to_uri(&lm.file_path))),
-                        (
-                            "range",
-                            lsp_range(
-                                s.line.saturating_sub(1),
-                                s.col.saturating_sub(1),
-                                e.line.saturating_sub(1),
-                                e.col.saturating_sub(1),
-                            ),
-                        ),
+                        ("range", lsp_range(sl, sc, el, ec)),
                     ]));
                 }
             }
@@ -325,14 +306,9 @@ impl LspServer {
         m.tiles
             .iter()
             .map(|tile| {
-                let s = outcome.source.line_col(tile.span.start);
-                let e = outcome.source.line_col(tile.span.end);
-                let range = lsp_range(
-                    s.line.saturating_sub(1),
-                    s.col.saturating_sub(1),
-                    e.line.saturating_sub(1),
-                    e.col.saturating_sub(1),
-                );
+                let (sl, sc) = outcome.source.line_col_utf16(tile.span.start);
+                let (el, ec) = outcome.source.line_col_utf16(tile.span.end);
+                let range = lsp_range(sl, sc, el, ec);
                 let kind = match &tile.kind {
                     TileKind::Type(t) => match t.def {
                         TypeDef::Enum { .. } => 10,    // Enum
@@ -373,17 +349,9 @@ impl LspServer {
         };
         let formatted = format_module(m);
         let sf = SourceFile::new(uri, text);
-        let end_lc = sf.line_col(text.len());
+        let (el, ec) = sf.line_col_utf16(text.len());
         vec![JsonValue::obj(vec![
-            (
-                "range",
-                lsp_range(
-                    0,
-                    0,
-                    end_lc.line.saturating_sub(1),
-                    end_lc.col.saturating_sub(1),
-                ),
-            ),
+            ("range", lsp_range(0, 0, el, ec)),
             ("newText", JsonValue::String(formatted)),
         ])]
     }
@@ -495,13 +463,24 @@ fn extract_uri_pos(params: Option<&JsonValue>) -> Option<(&str, usize, usize)> {
     Some((uri, line, col))
 }
 
-fn word_at_position(text: &str, line_0: usize, col_0: usize) -> Option<String> {
+fn word_at_position(text: &str, line_0: usize, utf16_col_0: usize) -> Option<String> {
     let line = text.lines().nth(line_0)?;
     let chars: Vec<char> = line.chars().collect();
     if chars.is_empty() {
         return None;
     }
-    let idx = col_0.min(chars.len().saturating_sub(1));
+    // Convert 0-based UTF-16 code-unit column (LSP 3.17) into Unicode char index.
+    let mut u16_acc = 0usize;
+    let mut char_idx = None;
+    for (i, &ch) in chars.iter().enumerate() {
+        let w = ch.len_utf16();
+        if utf16_col_0 >= u16_acc && utf16_col_0 < u16_acc + w {
+            char_idx = Some(i);
+            break;
+        }
+        u16_acc += w;
+    }
+    let idx = char_idx?;
     let is_w = |c: char| c.is_ascii_alphanumeric() || c == '_';
     if !is_w(chars[idx]) {
         return None;

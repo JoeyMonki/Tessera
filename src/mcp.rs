@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::codegen_ts::emit_typescript;
+use crate::codegen_rust::emit_rust;
 use crate::context::{render_audit_view, render_slice_json};
 use crate::editor::{edit_tile_in_file, EditOptions};
 use crate::gbnf::export_gbnf;
@@ -257,7 +257,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>, default_root: &Path) -> (
                 Err(e) => (e, true),
             }
         }
-        "tessera_build_ts" => {
+        "tessera_build_rust" => {
             let target = resolve_path("path");
             match Project::load(&target) {
                 Ok(proj) => {
@@ -272,7 +272,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>, default_root: &Path) -> (
                         } else {
                             default_root.join(out_dir)
                         };
-                        match proj.build_typescript_dir(&abs_out) {
+                        match proj.build_rust_dir(&abs_out) {
                             Ok(files) => {
                                 let arr: Vec<JsonValue> = files
                                     .into_iter()
@@ -290,7 +290,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>, default_root: &Path) -> (
                             Err(e) => (e, true),
                         }
                     } else if let Some(m) = proj.modules.first().and_then(|lm| lm.module.as_ref()) {
-                        (emit_typescript(m), false)
+                        (emit_rust(m), false)
                     } else {
                         ("No Tessera modules found.".into(), true)
                     }
@@ -360,11 +360,11 @@ fn tool_definitions() -> Vec<JsonValue> {
             vec![],
         ),
         tool_schema(
-            "tessera_build_ts",
-            "Compile verified Tessera module(s) to clean, zero-dependency TypeScript ESM with explicit capability injection.",
+            "tessera_build_rust",
+            "Compile verified Tessera module(s) to clean, zero-dependency Rust with explicit capability traits.",
             vec![
                 ("path", "string", "Path to .tsr file or project directory."),
-                ("out_dir", "string", "Optional output directory for multi-file ESM build."),
+                ("out_dir", "string", "Optional output directory for multi-file Rust crate build."),
             ],
             vec![],
         ),

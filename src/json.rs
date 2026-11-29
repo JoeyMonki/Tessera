@@ -140,11 +140,14 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         src: input,
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let v = p.parse_value()?;
@@ -159,6 +162,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -201,6 +205,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("Maximum JSON nesting depth ({}) exceeded", MAX_JSON_DEPTH));
+        }
+        self.depth += 1;
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut map = BTreeMap::new();
@@ -235,6 +249,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("Maximum JSON nesting depth ({}) exceeded", MAX_JSON_DEPTH));
+        }
+        self.depth += 1;
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '['
         self.skip_ws();
         let mut arr = Vec::new();
@@ -283,7 +307,8 @@ impl<'a> JsonParser<'a> {
                             if self.pos + 4 > self.bytes.len() {
                                 return Err("Truncated \\u escape".into());
                             }
-                            let hex = &self.src[self.pos..self.pos + 4];
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "Invalid non-ASCII \\u escape".to_string())?;
                             self.pos += 4;
                             let code = u32::from_str_radix(hex, 16)
                                 .map_err(|_| format!("Invalid \\u escape `{}`", hex))?;

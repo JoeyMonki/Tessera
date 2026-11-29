@@ -19,7 +19,7 @@ impl Default for Manifest {
             version: "0.1.0".into(),
             src_dir: "src".into(),
             out_dir: "dist".into(),
-            target: "ts".into(),
+            target: "rust".into(),
             emit_contracts: true,
         }
     }
@@ -89,7 +89,7 @@ pub fn init_project(dir: &Path, name_override: Option<&str>) -> Result<Vec<PathB
          src = \"src\"\n\
          \n\
          [build]\n\
-         target = \"ts\"\n\
+         target = \"rust\"\n\
          out_dir = \"dist\"\n\
          emit_contracts = true\n",
         pkg_name

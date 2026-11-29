@@ -57,7 +57,7 @@ Tessera adopts a **Hybrid Representation**:
 * **No `class` / inheritance / mixins**: Only `record` (product types), `enum` (sum types), and `effect` (capability interfaces).
 * **No `null` / `undefined` / `throw` exceptions**: All absence and failures flow explicitly via `Option<T>`, `Result<T, E>`, and `?`.
 * **No globals or implicit shared mutable state**: Bindings are immutable by default; records update via immutable copy syntax `obj with { field: val }`.
-* **No manual lifetime annotations (borrow checker)**: Business logic stays free of lifetime wrestling, using value semantics and automatic memory management (host-managed in the interpreter / TypeScript backend, with Perceus-style reference counting planned for native/Wasm targets).
+* **No manual lifetime annotations (borrow checker)**: Business logic stays free of lifetime wrestling, using immutable value semantics and automatic memory management (with value cloning and `Arc` closures in the Rust backend, and Perceus-style reference counting planned for future direct native/Wasm targets).
 * **No wildcard imports (`import foo.*`)**: Every imported symbol is listed explicitly so provenance is locally traceable.
 
 ---
@@ -117,7 +117,7 @@ The biggest obstacle for a new language is unfamiliarity in pretraining corpora.
 2. **`SPEC.md < 4,000 Tokens` Hard Budget**: The entire language specification fits inside a single cached system prompt, enabling immediate zero-shot authoring by frontier models.
 3. **Strict LL(1) Grammar with GBNF Export**: `tessera grammar --format gbnf` exports a complete GGML GBNF grammar for constrained decoding, eliminating syntax errors at sampling time.
 4. **Ecosystem Symbiosis & Natural RLVR Fit**:
-   * Compiles cleanly to multi-file ESM **TypeScript** with capability injection (interoperating with the npm/Bun/Node ecosystem immediately).
+   * Compiles cleanly to zero-dependency multi-module **Rust** (`std`-only crate) with explicit `&dyn <Effect>Effect` capability traits, checked 64-bit integer / finite float arithmetic, and real OS-thread structured concurrency via `std::thread::scope`.
    * Provides fast, deterministic 0/1 verification signals ideal for RLVR (Reinforcement Learning with Verifiable Rewards) synthetic data generation and post-training.
 
 ---
@@ -128,7 +128,7 @@ The biggest obstacle for a new language is unfamiliarity in pretraining corpora.
   - Sub-millisecond startup for high-frequency agent tool calls, single static binary, instant builds, and clean algebraic representations for AST / Checker / Prover / Evaluator.
 * **Execution Backends**:
   - **Built-in Deterministic Tree-Walking Sandbox**: Native effect mocking, call-trace recording, `ensures` checking, and property fuzzing with shrinking.
-  - **TypeScript Code Generator (`tessera build --target ts`)**: Lowers `uses [...]` into explicit capability objects and `parallel { ... }` into `Promise.all`, eliminating function coloring naturally, with optional runtime `--contracts` assertions.
+  - **Rust Code Generator (`tessera build --target rust`)**: Lowers `uses [...]` into explicit `&dyn <Effect>Effect` capability traits and `parallel { ... }` into `std::thread::scope`, eliminating function coloring naturally while preserving native checked `i64`/`f64` arithmetic, auto-boxed recursive ADTs, and optional runtime `--contracts` assertions.
 * **Agent & IDE Surfaces**:
   - **CLI**: `init`, `check`, `test`, `prove`, `index`, `context`, `audit`, `edit`, `delete-tile`, `fmt`, `build`, `grammar`, `bench`, `lsp`, `mcp`
   - **MCP Server (`tessera mcp`)**: Native stdio JSON-RPC 2.0 server for coding agents

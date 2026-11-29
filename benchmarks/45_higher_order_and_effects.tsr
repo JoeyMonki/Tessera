@@ -1,9 +1,9 @@
 module bench.higher_order_effects
 
 // Benchmark 45 (Higher-Order Functions Returning Closures, Generic Combinators,
-// JS Reserved-Word Identifiers, & `parallel` Structured Concurrency):
+// Rust Reserved-Word Identifiers, & `parallel` Structured Concurrency):
 // Stress-tests closure-returning functions `Fn(A) -> B`, generic `compose<A, B, C>`,
-// JS reserved words as parameter/local names (`default`, `class`, `switch`, `const`),
+// Rust reserved words as parameter/local names (`async`, `move`, `ref`, `const`, `loop`),
 // and structured concurrency `parallel` with effect-tracking contracts
 
 pub effect PriceFeed {
@@ -29,14 +29,14 @@ pub fn apply_pipeline(start: Int, ops: List<Fn(Int) -> Int>) -> Int {
   return List.fold(items: ops, init: start, f: fn(acc, op) => op(acc))
 }
 
-@intent "Stress-test JS/TS reserved words as Tessera parameter and local variable names (safely escaped in TS codegen)"
-pub fn js_reserved_torture(class: Int, default: Int, switch: Bool) -> Int {
-  let const = class + default
-  let delete = if switch { const * 2 } else { const + 1 }
-  return delete
+@intent "Stress-test Rust reserved words as Tessera parameter and local variable names (safely escaped via r#... in Rust codegen)"
+pub fn reserved_ident_torture(async: Int, move: Int, ref: Bool) -> Int {
+  let const = async + move
+  let loop = if ref { const * 2 } else { const + 1 }
+  return loop
 }
 
-@intent "Fetch price and tax rate concurrently and compute tax-inclusive total (no async/await; compiles to Promise.all)"
+@intent "Fetch price and tax rate concurrently and compute tax-inclusive total (no async/await; compiles to std::thread::scope)"
 pub fn quoted_total(symbol: String, region: String) -> Result<Int, String>
   uses [PriceFeed.fetch, TaxFeed.rate_bps]
   ensures(res) {
@@ -60,9 +60,9 @@ tests {
     expect fg(4) == 21
     expect apply_pipeline(start: 4, ops: [f, g, fn(n: Int) => n + 9]) == 30
   }
-  case "JS reserved words work cleanly as parameters and local names" {
-    expect js_reserved_torture(class: 10, default: 5, switch: true) == 30
-    expect js_reserved_torture(class: 10, default: 5, switch: false) == 16
+  case "Rust reserved words work cleanly as parameters and local names" {
+    expect reserved_ident_torture(async: 10, move: 5, ref: true) == 30
+    expect reserved_ident_torture(async: 10, move: 5, ref: false) == 16
   }
   case "parallel concurrent effects and contract trace tracking" {
     mock PriceFeed.fetch => Ok(20000)

@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use tessera::codegen_ts::{emit_typescript_with_options, TsEmitOptions};
 use tessera::checker::ImportedSymbols;
+use tessera::codegen_rust::{emit_rust_with_options, RustEmitOptions};
 use tessera::editor::{delete_tile_in_file, edit_tile_in_file, EditOptions};
 use tessera::json::{parse_json, JsonValue};
 use tessera::lsp::LspServer;
@@ -398,16 +398,11 @@ fn mcp_all_remaining_tools_spec_gbnf_audit_index_build_and_notifications() {
 }
 
 // =========================================================================
-// 5. Full Sandbox-to-TypeScript Execution Parity Test (Live Bun Execution!)
+// 5. Full Sandbox-to-Rust Execution Parity Test (Live `rustc` Compilation!)
 // =========================================================================
 
 #[test]
-fn sandbox_and_compiled_typescript_produce_identical_results_in_bun() {
-    // Skip gracefully only if `bun` is not installed on the host machine
-    if Command::new("bun").arg("--version").output().is_err() {
-        return;
-    }
-
+fn sandbox_and_compiled_rust_produce_identical_results_and_order_hub_builds() {
     let tsr = r#"module parity.mega
 
 pub type TagId = newtype String where len(self) > 0
@@ -464,41 +459,153 @@ tests {
     assert!(!outcome.has_errors(), "Diagnostics: {:#?}", outcome.diagnostics);
     assert_eq!(rep.unwrap().passed_count(), 1);
 
-    let ts_code = emit_typescript_with_options(
+    let rs_code = emit_rust_with_options(
         outcome.module.as_ref().unwrap(),
         &ImportedSymbols::default(),
-        TsEmitOptions {
+        RustEmitOptions {
             emit_contracts: true,
+            standalone: true,
         },
     );
 
-    let tmp = std::env::temp_dir().join("tessera_parity_bun_test");
+    let tmp = std::env::temp_dir().join("tessera_parity_rust_test");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    fs::write(tmp.join("mega.ts"), ts_code).unwrap();
+    fs::write(tmp.join("mega.rs"), rs_code).unwrap();
     fs::write(
-        tmp.join("check.ts"),
-        "import { run_parity_suite } from \"./mega.ts\";\n\
-         const v = run_parity_suite({ factor: 3 });\n\
-         if (v !== 40) { throw new Error(`Parity mismatch: expected 40, got ${v}`); }\n\
-         console.log(\"PARITY_OK:\", v);\n",
+        tmp.join("main.rs"),
+        "mod mega;\n\
+         fn main() {\n\
+           let v = mega::run_parity_suite(3);\n\
+           assert_eq!(v, 40, \"Parity mismatch: expected 40, got {}\", v);\n\
+           println!(\"PARITY_OK: {}\", v);\n\
+         }\n",
     )
     .unwrap();
 
-    let output = Command::new("bun")
-        .arg("run")
-        .arg(tmp.join("check.ts"))
+    let bin = tmp.join(if cfg!(windows) { "mega_bin.exe" } else { "mega_bin" });
+    let comp = Command::new("rustc")
+        .args(["--edition", "2021"])
+        .arg(tmp.join("main.rs"))
+        .arg("-o")
+        .arg(&bin)
         .output()
-        .expect("run bun");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = fs::remove_dir_all(&tmp);
-
+        .expect("run rustc");
     assert!(
-        output.status.success(),
-        "Bun execution failed!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        comp.status.success(),
+        "rustc compilation failed!\nSTDERR:\n{}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let run = Command::new(&bin).output().expect("run compiled binary");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(
+        run.status.success() && stdout.contains("PARITY_OK: 40"),
+        "Compiled Rust execution failed!\nSTDOUT:\n{}\nSTDERR:\n{}",
         stdout,
         stderr
     );
-    assert!(stdout.contains("PARITY_OK: 40"));
+
+    // Multi-file flagship project `order_hub` -> build full Rust crate + compile & execute via rustc!
+    let order_hub_proj = Project::load(&example_path("examples/order_hub/src")).unwrap();
+    let crate_dir = std::env::temp_dir().join("tessera_order_hub_rust_crate");
+    let _ = fs::remove_dir_all(&crate_dir);
+    order_hub_proj
+        .build_rust_dir_with_options(
+            &crate_dir,
+            RustEmitOptions {
+                emit_contracts: true,
+                standalone: false,
+            },
+        )
+        .expect("build order_hub rust crate");
+    fs::write(
+        crate_dir.join("main.rs"),
+        r#"#![allow(unused_variables, dead_code, unused_parens, non_snake_case, unused_imports)]
+mod tessera_rt;
+mod hub_models;
+mod hub_pricing;
+mod hub_checkout;
+
+use hub_checkout::{checkout_cart, ClockEffect, CouponStoreEffect, InventoryStoreEffect};
+use hub_models::{CartLine, CheckoutReceipt, Envelope, Sku};
+use tessera_rt::TsrMap;
+
+struct FakeInv;
+impl InventoryStoreEffect for FakeInv {
+    fn snapshot(&self) -> Result<TsrMap<Sku, i64>, String> {
+        Ok(TsrMap::empty().set(Sku(String::from("GPU-1")), 10))
+    }
+    fn reserve(&self, _sku_summary: String, _amount_cents: i64) -> Result<(), String> {
+        Ok(())
+    }
+}
+struct FakeCoupon;
+impl CouponStoreEffect for FakeCoupon {
+    fn lookup_percent(&self, _code: String) -> Option<i64> {
+        Some(20)
+    }
+}
+struct FakeClock;
+impl ClockEffect for FakeClock {
+    fn now_ms(&self) -> i64 {
+        1750000000
+    }
+}
+
+fn main() {
+    let cart = vec![CartLine {
+        sku: Sku(String::from("GPU-1")),
+        unit_price_cents: 50000,
+        qty: 2,
+        active: true,
+    }
+    .__check()];
+    let res = checkout_cart(
+        cart,
+        Some(String::from("VIP20")),
+        &FakeClock,
+        &FakeCoupon,
+        &FakeInv,
+    );
+    assert_eq!(
+        res,
+        Envelope::Success {
+            data: CheckoutReceipt {
+                sku_summary: String::from("GPU-1"),
+                subtotal_cents: 100000,
+                discount_cents: 20000,
+                payable_cents: 80000,
+            },
+            timestamp_ms: 1750000000,
+        }
+    );
+    println!("ORDER_HUB_RUST_NATIVE_OK");
+}
+"#,
+    )
+    .unwrap();
+    let hub_bin = crate_dir.join(if cfg!(windows) { "hub.exe" } else { "hub" });
+    let hub_comp = Command::new("rustc")
+        .args(["--edition", "2021"])
+        .arg(crate_dir.join("main.rs"))
+        .arg("-o")
+        .arg(&hub_bin)
+        .output()
+        .expect("rustc order_hub");
+    assert!(
+        hub_comp.status.success(),
+        "rustc failed on multi-file order_hub crate!\nSTDERR:\n{}",
+        String::from_utf8_lossy(&hub_comp.stderr)
+    );
+    let hub_run = Command::new(&hub_bin).output().expect("run hub bin");
+    let hub_out = String::from_utf8_lossy(&hub_run.stdout);
+    let _ = fs::remove_dir_all(&crate_dir);
+    assert!(
+        hub_run.status.success() && hub_out.contains("ORDER_HUB_RUST_NATIVE_OK"),
+        "order_hub compiled binary failed!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        hub_out,
+        String::from_utf8_lossy(&hub_run.stderr)
+    );
 }

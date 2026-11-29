@@ -19,7 +19,7 @@ pub fn shadowing_and_closures() -> Int {
   return f1(1) + f2(2)
 }
 
-@intent "Stress-test negative integer division and modulo semantics (truncating toward zero, matching Rust and JS Math.trunc)"
+@intent "Stress-test negative integer division and modulo semantics (truncating toward zero, strictly matching sandbox and compiled Rust)"
 pub fn negative_div_mod() -> List<Int> {
   return [
     -7 / 2,

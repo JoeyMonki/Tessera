@@ -3,10 +3,14 @@ use crate::diagnostic::Diagnostic;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 pub fn parse(tokens: &[Token]) -> (Option<ModuleFile>, Vec<Diagnostic>) {
     let mut parser = Parser {
         tokens,
         pos: 0,
+        depth: 0,
+        depth_error_emitted: false,
         diagnostics: Vec::new(),
     };
     let module = parser.parse_module();
@@ -16,10 +20,35 @@ pub fn parse(tokens: &[Token]) -> (Option<ModuleFile>, Vec<Diagnostic>) {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
+    depth_error_emitted: bool,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            if !self.depth_error_emitted {
+                self.depth_error_emitted = true;
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0104_MAX_NESTING_DEPTH",
+                        self.current().span,
+                        format!(
+                            "Maximum syntax nesting depth ({}) exceeded.",
+                            MAX_PARSE_DEPTH
+                        ),
+                    )
+                    .with_fix("Reduce nesting depth of expressions, blocks, types, or patterns."),
+                );
+            }
+            return Err(());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn current(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -734,6 +763,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_ref(&mut self) -> Result<TypeRef, ()> {
+        self.with_depth(|p| p.parse_type_ref_inner())
+    }
+
+    fn parse_type_ref_inner(&mut self) -> Result<TypeRef, ()> {
         let (name, start) = self.expect_ident("type name")?;
         let mut end = start;
         let mut args = Vec::new();
@@ -766,6 +799,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Block, ()> {
+        self.with_depth(|p| p.parse_block_inner())
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, ()> {
         let start = self.expect(TokenKind::LBrace, "`{`")?.span;
         let mut stmts = Vec::new();
         let mut tail = None;
@@ -845,7 +882,7 @@ impl<'a> Parser<'a> {
     // Precedence climbing expression parser:
     // or -> and -> equality -> comparison -> term -> factor -> unary -> postfix -> primary
     fn parse_expr(&mut self, allow_record_lit: bool) -> Result<Expr, ()> {
-        self.parse_or(allow_record_lit)
+        self.with_depth(|p| p.parse_or(allow_record_lit))
     }
 
     fn parse_or(&mut self, allow_record_lit: bool) -> Result<Expr, ()> {
@@ -979,9 +1016,9 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self, allow_record_lit: bool) -> Result<Expr, ()> {
         match self.current().kind {
-            TokenKind::Minus => {
-                let start = self.advance().span;
-                let expr = self.parse_unary(allow_record_lit)?;
+            TokenKind::Minus => self.with_depth(|p| {
+                let start = p.advance().span;
+                let expr = p.parse_unary(allow_record_lit)?;
                 let span = start.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -990,10 +1027,10 @@ impl<'a> Parser<'a> {
                     },
                     span,
                 })
-            }
-            TokenKind::Not => {
-                let start = self.advance().span;
-                let expr = self.parse_unary(allow_record_lit)?;
+            }),
+            TokenKind::Not => self.with_depth(|p| {
+                let start = p.advance().span;
+                let expr = p.parse_unary(allow_record_lit)?;
                 let span = start.merge(expr.span);
                 Ok(Expr {
                     kind: ExprKind::Unary {
@@ -1002,7 +1039,7 @@ impl<'a> Parser<'a> {
                     },
                     span,
                 })
-            }
+            }),
             _ => self.parse_postfix(allow_record_lit),
         }
     }
@@ -1335,6 +1372,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr, ()> {
+        self.with_depth(|p| p.parse_if_expr_inner())
+    }
+
+    fn parse_if_expr_inner(&mut self) -> Result<Expr, ()> {
         let start = self.expect(TokenKind::If, "`if`")?.span;
         let cond = self.parse_expr(false)?;
         let then_block = self.parse_block()?;
@@ -1395,6 +1436,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
+        self.with_depth(|p| p.parse_pattern_inner())
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, ()> {
         let tok = self.current().clone();
         match tok.kind {
             TokenKind::IntLit(v) => {

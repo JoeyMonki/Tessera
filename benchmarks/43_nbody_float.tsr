@@ -1,7 +1,7 @@
 module bench.nbody_float
 
 // Benchmark 43 (CLBG n-body & Numerical Float Torture):
-// Stress-tests Float arithmetic (ensuring Float division `/` is never truncated by Math.trunc in TS codegen),
+// Stress-tests finite Float arithmetic (including non-truncated Float division `/`),
 // unary negation `-x`, float comparison, Newton-Raphson square root recursion, and immutable record `with` integration
 
 pub type Body = record {

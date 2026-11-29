@@ -307,6 +307,19 @@ impl<'a> Checker<'a> {
         match &t.def {
             TypeDef::Newtype { base, refinement } => {
                 let base_ty = self.resolve_type_ref(base, &t.type_params);
+                if self.type_has_inline_cycle(&t.name, base) {
+                    self.emit(
+                        Diagnostic::error(
+                            "E0214_CYCLIC_TYPE",
+                            t.span,
+                            format!(
+                                "Infinite-size cyclic newtype `{}` contains itself without heap indirection.",
+                                t.name
+                            ),
+                        )
+                        .with_fix("Wrap the recursive reference in `List<...>`, `Map<...>`, or an `enum`."),
+                    );
+                }
                 if let Some(pred) = refinement {
                     let mut env = HashMap::new();
                     env.insert("self".to_string(), base_ty);
@@ -326,6 +339,19 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     let fty = self.resolve_type_ref(&f.ty, &t.type_params);
+                    if self.type_has_inline_cycle(&t.name, &f.ty) {
+                        self.emit(
+                            Diagnostic::error(
+                                "E0214_CYCLIC_TYPE",
+                                f.span,
+                                format!(
+                                    "Infinite-size cyclic record `{}` reaches itself via field `{}` without heap indirection.",
+                                    t.name, f.name
+                                ),
+                            )
+                            .with_fix("Use `List<T>`, `Map<K, V>`, or an `enum` variant to break the value-size cycle."),
+                        );
+                    }
                     env.insert(f.name.clone(), fty);
                 }
                 if let Some(inv) = invariant {
@@ -348,6 +374,86 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Detect whether `tr` can reach `target` through strictly inline (non-heap-indirected)
+    /// `record`, `newtype`, `Option`, or `Result` fields. `List`, `Map`, `Fn`, and `enum`
+    /// (whose recursive variant fields are auto-boxed by the Rust backend) break value cycles.
+    fn type_has_inline_cycle(&self, target: &str, tr: &TypeRef) -> bool {
+        let mut visiting = HashSet::new();
+        let subst = HashMap::new();
+        self.type_reaches_inline(tr, target, &subst, &mut visiting, 0)
+    }
+
+    fn type_reaches_inline(
+        &self,
+        tr: &TypeRef,
+        target: &str,
+        subst: &HashMap<String, TypeRef>,
+        visiting: &mut HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if let Some(mapped) = subst.get(&tr.name) {
+            return self.type_reaches_inline(mapped, target, &HashMap::new(), visiting, depth + 1);
+        }
+        if tr.name == target {
+            return true;
+        }
+        // Heap-indirected container / closure types break inline value-size cycles.
+        if matches!(tr.name.as_str(), "List" | "Map" | "Fn") {
+            return false;
+        }
+        // `Option<T>` and `Result<T, E>` store payloads inline (no heap box).
+        if matches!(tr.name.as_str(), "Option" | "Result") {
+            return tr
+                .args
+                .iter()
+                .any(|a| self.type_reaches_inline(a, target, subst, visiting, depth + 1));
+        }
+        let Some(td) = self.types.get(&tr.name).copied() else {
+            return false;
+        };
+        // `enum` variants are automatically boxed when recursive in `codegen_rust`.
+        if matches!(td.def, TypeDef::Enum { .. }) {
+            return false;
+        }
+        if !visiting.insert(td.name.clone()) {
+            return false;
+        }
+        let mut next_subst = HashMap::new();
+        for (tp, arg) in td.type_params.iter().zip(tr.args.iter()) {
+            let resolved_arg = Self::apply_type_ref_subst(arg, subst);
+            next_subst.insert(tp.clone(), resolved_arg);
+        }
+        let found = match &td.def {
+            TypeDef::Newtype { base, .. } => {
+                self.type_reaches_inline(base, target, &next_subst, visiting, depth + 1)
+            }
+            TypeDef::Record { fields, .. } => fields
+                .iter()
+                .any(|f| self.type_reaches_inline(&f.ty, target, &next_subst, visiting, depth + 1)),
+            TypeDef::Enum { .. } => false,
+        };
+        visiting.remove(&td.name);
+        found
+    }
+
+    fn apply_type_ref_subst(tr: &TypeRef, subst: &HashMap<String, TypeRef>) -> TypeRef {
+        if let Some(mapped) = subst.get(&tr.name) {
+            return mapped.clone();
+        }
+        TypeRef {
+            name: tr.name.clone(),
+            args: tr
+                .args
+                .iter()
+                .map(|a| Self::apply_type_ref_subst(a, subst))
+                .collect(),
+            span: tr.span,
         }
     }
 

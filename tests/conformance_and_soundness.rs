@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tessera::checker::ImportedSymbols;
-use tessera::codegen_ts::{emit_typescript_with_options, TsEmitOptions};
+use tessera::codegen_rust::{emit_rust_runtime, emit_rust_with_options, RustEmitOptions};
 use tessera::fmt::format_module;
 use tessera::gbnf::export_gbnf;
 use tessera::prover::{prove_module, ProofStatus};
@@ -14,26 +14,54 @@ fn repo_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
+fn compile_and_run_rust(tmp: &Path, main_rs: &str, expected_marker: &str) {
+    fs::write(tmp.join("main.rs"), main_rs).unwrap();
+    let bin = tmp.join(if cfg!(windows) { "driver.exe" } else { "driver" });
+    let comp = Command::new("rustc")
+        .args(["--edition", "2021"])
+        .arg(tmp.join("main.rs"))
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("invoke rustc");
+    if !comp.status.success() {
+        let stderr = String::from_utf8_lossy(&comp.stderr).to_string();
+        let _ = fs::remove_dir_all(tmp);
+        panic!("rustc compilation FAILED!\nSTDERR:\n{}", stderr);
+    }
+    let run = Command::new(&bin).output().expect("run compiled binary");
+    let stdout = String::from_utf8_lossy(&run.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
+    let _ = fs::remove_dir_all(tmp);
+    assert!(
+        run.status.success() && stdout.contains(expected_marker),
+        "Compiled Rust binary execution FAILED!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        stdout,
+        stderr
+    );
+}
+
 // =========================================================================
-// 1. Heavy Stress Benchmarks (11..=15):
-//    Check + Inline Tests + Formatter Idempotence + Bun Differential Parity
+// 1. Heavy Stress Benchmarks (41..=45):
+//    Check + Inline Tests + Formatter Idempotence + Native `rustc` Parity
 // =========================================================================
 
 #[test]
-fn heavy_stress_benchmarks_41_to_45_pass_check_fmt_and_bun_parity() {
+fn heavy_stress_benchmarks_41_to_45_pass_check_fmt_and_rust_parity() {
     let files = [
-        "41_json_parser.tsr",
-        "42_mini_interpreter.tsr",
-        "43_nbody_float.tsr",
-        "44_exercism_canonical.tsr",
-        "45_higher_order_and_effects.tsr",
+        ("m41", "41_json_parser.tsr"),
+        ("m42", "42_mini_interpreter.tsr"),
+        ("m43", "43_nbody_float.tsr"),
+        ("m44", "44_exercism_canonical.tsr"),
+        ("m45", "45_higher_order_and_effects.tsr"),
     ];
 
-    let tmp = std::env::temp_dir().join("tessera_heavy_benchmarks_41_45");
+    let tmp = std::env::temp_dir().join("tessera_heavy_benchmarks_41_45_rust");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("tessera_rt.rs"), emit_rust_runtime()).unwrap();
 
-    for f in &files {
+    for (mod_name, f) in &files {
         let src = fs::read_to_string(repo_path(&format!("benchmarks/{}", f)))
             .expect("read heavy benchmark");
         let (outcome, report) = check_and_test_source(*f, &src);
@@ -62,127 +90,112 @@ fn heavy_stress_benchmarks_41_to_45_pass_check_fmt_and_bun_parity() {
         let fmt2 = format_module(re_out.module.as_ref().unwrap());
         assert_eq!(fmt1, fmt2, "Formatter not idempotent on `{}`", f);
 
-        // Emit TypeScript with runtime contracts enabled
-        let ts = emit_typescript_with_options(
+        // Emit Rust with runtime contracts enabled
+        let rs = emit_rust_with_options(
             module,
             &ImportedSymbols::default(),
-            TsEmitOptions {
+            RustEmitOptions {
                 emit_contracts: true,
+                standalone: false,
             },
         );
-        let stem = f.trim_end_matches(".tsr");
-        fs::write(tmp.join(format!("{}.ts", stem)), ts).unwrap();
+        fs::write(tmp.join(format!("{}.rs", mod_name)), rs).unwrap();
     }
 
-    if Command::new("bun").arg("--version").output().is_err() {
-        let _ = fs::remove_dir_all(&tmp);
-        return;
-    }
+    let driver = r#"#![allow(unused_imports, dead_code)]
+mod tessera_rt;
+mod m41;
+mod m42;
+mod m43;
+mod m44;
+mod m45;
 
-    let driver = r#"
-import { parse_json_doc, json_semantic_eq } from "./41_json_parser.ts";
-import { run_lexical_closure_demo, run_curried_if_demo, eval_expr, Expr, BinOp } from "./42_mini_interpreter.ts";
-import { float_div_check, sqrt_approx, simulate_energy_drift } from "./43_nbody_float.ts";
-import { is_leap_year, brackets_paired, find_anagrams, luhn_valid, unicode_char_len } from "./44_exercism_canonical.ts";
-import { make_linear, compose, apply_pipeline, js_reserved_torture, quoted_total } from "./45_higher_order_and_effects.ts";
+use tessera_rt::{TsrFn1, TsrMap};
 
-function eq(a: unknown, b: unknown, label: string) {
-  const sa = JSON.stringify(a);
-  const sb = JSON.stringify(b);
-  if (sa !== sb) throw new Error(`DIFF MISMATCH [${label}]: got ${sa}, expected ${sb}`);
+fn s(x: &str) -> String { String::from(x) }
+
+fn approx(a: f64, b: f64, eps: f64, label: &str) {
+    assert!(a.is_finite() && (a - b).abs() <= eps, "FLOAT MISMATCH [{}]: got {}, expected {}", label, a, b);
 }
 
-function approx(a: number, b: number, eps: number, label: string) {
-  if (!Number.isFinite(a) || Math.abs(a - b) > eps) {
-    throw new Error(`FLOAT MISMATCH [${label}]: got ${a}, expected ${b} +/- ${eps}`);
-  }
-}
+fn main() {
+    // 41 JSON Parser (recursive ADT, escapes, Unicode, Map structural ==)
+    assert_eq!(m41::json_semantic_eq(s("{\"a\": 1, \"b\": [2, 3]}"), s("{\"b\": [2, 3], \"a\": 1}")), Ok(true));
+    assert_eq!(m41::json_semantic_eq(s("{\"a\": 1}"), s("{\"a\": 2}")), Ok(false));
+    assert_eq!(m41::json_semantic_eq(s("{\"a\": 1}"), s("{\"b\": 1}")), Ok(false));
+    assert_eq!(m41::parse_json_doc(s("01")), Err(m41::JsonError::InvalidNumber { raw: s("01"), pos: 0 }));
+    assert_eq!(m41::parse_json_doc(s("[1, 2,]")), Err(m41::JsonError::UnexpectedChar { ch: s("]"), pos: 6 }));
+    assert_eq!(m41::parse_json_doc(s("\"中文🚀\\n\\t\\\"ok\\\"\"")), Ok(m41::JsonVal::JStr { v: s("中文🚀\n\t\"ok\"") }));
 
-// 11 JSON Parser (recursive ADT, escapes, Unicode, Map structural ==)
-eq(json_semantic_eq({ a: "{\"a\": 1, \"b\": [2, 3]}", b: "{\"b\": [2, 3], \"a\": 1}" }), { ok: true, value: true }, "json eq reordered");
-eq(json_semantic_eq({ a: "{\"a\": 1}", b: "{\"a\": 2}" }), { ok: true, value: false }, "json neq value");
-eq(json_semantic_eq({ a: "{\"a\": 1}", b: "{\"b\": 1}" }), { ok: true, value: false }, "json neq key");
-eq(parse_json_doc({ input: "01" }), { ok: false, error: { _tag: "InvalidNumber", raw: "01", pos: 0 } }, "json leading zero");
-eq(parse_json_doc({ input: "[1, 2,]" }), { ok: false, error: { _tag: "UnexpectedChar", ch: "]", pos: 6 } }, "json trailing comma");
-eq(parse_json_doc({ input: "\"中文🚀\\n\\t\\\"ok\\\"\"" }), { ok: true, value: { _tag: "JStr", v: "中文🚀\n\t\"ok\"" } }, "json unicode escapes");
-
-// 12 Mini Interpreter (recursive ADT + Map closures + lexical scope + currying)
-eq(run_lexical_closure_demo(), { ok: true, value: { _tag: "VInt", n: 42 } }, "interp lexical closure");
-eq(run_curried_if_demo(), { ok: true, value: { _tag: "VInt", n: 13 } }, "interp curried if");
-eq(
-  eval_expr({
-    expr: Expr.EBin({ op: BinOp.Div, left: Expr.ELit({ n: 10 }), right: Expr.ELit({ n: 0 }) }),
-    env: { __entries: new Map() },
-  }),
-  { ok: false, error: { _tag: "DivisionByZero" } },
-  "interp div0"
-);
-
-// 13 n-body Float (Float division MUST NOT be truncated!)
-approx(float_div_check(), 1.75, 1e-9, "float_div_check");
-approx(sqrt_approx({ x: 2.0 }), Math.SQRT2, 1e-6, "sqrt_approx(2.0)");
-approx(sqrt_approx({ x: 0.25 }), 0.5, 1e-6, "sqrt_approx(0.25)");
-const drift = simulate_energy_drift();
-if (!Number.isFinite(drift) || drift >= 0.0001) {
-  throw new Error(`NBODY DRIFT FAILED: got ${drift}`);
-}
-
-// 14 Exercism Canonical (Leap, Brackets + Unicode, Anagrams Map == Map, Luhn, Unicode len)
-eq(is_leap_year({ year: 1900 }), false, "leap 1900");
-eq(is_leap_year({ year: 2000 }), true, "leap 2000");
-eq(brackets_paired({ input: "λ(x) = [x + 🚀] + {中文}" }), true, "brackets unicode");
-eq(brackets_paired({ input: "[{]}" }), false, "brackets mismatch");
-eq(find_anagrams({ target: "listen", candidates: ["enlists", "google", "inlets", "banana", "Listen"] }), ["inlets"], "anagrams map eq");
-eq(find_anagrams({ target: "BANANA", candidates: ["BANANA", "Banana", "banana"] }), [], "anagrams exclude self");
-eq(luhn_valid({ code: "055 444 285" }), true, "luhn valid");
-eq(luhn_valid({ code: "055 444 286" }), false, "luhn invalid");
-eq(luhn_valid({ code: "0" }), false, "luhn single zero");
-eq(unicode_char_len({ text: "中文🚀🔥" }), 4, "unicode char len");
-
-// 15 Higher-Order Closures, Reserved Words, & Structured Parallel Concurrency
-const f = make_linear({ a: 3, b: 1 });
-const g = make_linear({ a: 2, b: -5 });
-const fg = compose({ f, g });
-eq(fg(4), 21, "higher-order compose");
-eq(apply_pipeline({ start: 4, ops: [f, g, (n: number) => n + 9] }), 30, "apply_pipeline");
-eq(js_reserved_torture({ class: 10, default: 5, switch: true }), 30, "js_reserved true");
-eq(js_reserved_torture({ class: 10, default: 5, switch: false }), 16, "js_reserved false");
-
-const quoted = await quoted_total(
-  { symbol: "TSR", region: "US" },
-  {
-    PriceFeed: { fetch: async () => ({ ok: true as const, value: 20000 }) },
-    TaxFeed: { rate_bps: async () => 825 },
-  }
-);
-eq(quoted, { ok: true, value: 21650 }, "parallel quoted_total");
-
-console.log("HEAVY_BENCHMARKS_11_15_BUN_DIFF_OK");
-"#;
-
-    fs::write(tmp.join("driver.ts"), driver).unwrap();
-    let out = Command::new("bun")
-        .arg("run")
-        .arg(tmp.join("driver.ts"))
-        .output()
-        .expect("run bun");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let _ = fs::remove_dir_all(&tmp);
-
-    assert!(
-        out.status.success(),
-        "Heavy benchmarks 11..15 Bun differential verification FAILED!\nSTDOUT:\n{}\nSTDERR:\n{}",
-        stdout,
-        stderr
+    // 42 Mini Interpreter (boxed recursive ADT + Map closures + lexical scope + currying)
+    assert_eq!(m42::run_lexical_closure_demo(), Ok(m42::RuntimeVal::VInt { n: 42 }));
+    assert_eq!(m42::run_curried_if_demo(), Ok(m42::RuntimeVal::VInt { n: 13 }));
+    assert_eq!(
+        m42::eval_expr(
+            m42::Expr::EBin {
+                op: m42::BinOp::Div,
+                left: Box::new(m42::Expr::ELit { n: 10 }),
+                right: Box::new(m42::Expr::ELit { n: 0 }),
+            },
+            TsrMap::empty(),
+        ),
+        Err(m42::EvalError::DivisionByZero)
     );
-    assert!(stdout.contains("HEAVY_BENCHMARKS_11_15_BUN_DIFF_OK"));
+
+    // 43 n-body Float (checked finite Float division & Newton sqrt)
+    approx(m43::float_div_check(), 1.75, 1e-9, "float_div_check");
+    approx(m43::sqrt_approx(2.0), std::f64::consts::SQRT_2, 1e-6, "sqrt_approx(2.0)");
+    approx(m43::sqrt_approx(0.25), 0.5, 1e-6, "sqrt_approx(0.25)");
+    let drift = m43::simulate_energy_drift();
+    assert!(drift.is_finite() && drift < 0.0001, "NBODY DRIFT FAILED: {}", drift);
+
+    // 44 Exercism Canonical (Leap, Brackets + Unicode, Anagrams Map == Map, Luhn, Unicode len)
+    assert_eq!(m44::is_leap_year(1900), false);
+    assert_eq!(m44::is_leap_year(2000), true);
+    assert_eq!(m44::brackets_paired(s("λ(x) = [x + 🚀] + {中文}")), true);
+    assert_eq!(m44::brackets_paired(s("[{]}")), false);
+    assert_eq!(
+        m44::find_anagrams(s("listen"), vec![s("enlists"), s("google"), s("inlets"), s("banana"), s("Listen")]),
+        vec![s("inlets")]
+    );
+    assert_eq!(
+        m44::find_anagrams(s("BANANA"), vec![s("BANANA"), s("Banana"), s("banana")]),
+        Vec::<String>::new()
+    );
+    assert_eq!(m44::luhn_valid(s("055 444 285")), true);
+    assert_eq!(m44::luhn_valid(s("055 444 286")), false);
+    assert_eq!(m44::luhn_valid(s("0")), false);
+    assert_eq!(m44::unicode_char_len(s("中文🚀🔥")), 4);
+
+    // 45 Higher-Order Closures, Rust Reserved Words (`r#...`), & `parallel` OS Threads
+    let f = m45::make_linear(3, 1);
+    let g = m45::make_linear(2, -5);
+    let fg = m45::compose(f.clone(), g.clone());
+    assert_eq!(fg.call(4), 21);
+    assert_eq!(m45::apply_pipeline(4, vec![f, g, TsrFn1::new(|n| n + 9)]), 30);
+    assert_eq!(m45::reserved_ident_torture(10, 5, true), 30);
+    assert_eq!(m45::reserved_ident_torture(10, 5, false), 16);
+
+    struct FakePrice;
+    impl m45::PriceFeedEffect for FakePrice {
+        fn fetch(&self, _symbol: String) -> Result<i64, String> { Ok(20000) }
+    }
+    struct FakeTax;
+    impl m45::TaxFeedEffect for FakeTax {
+        fn rate_bps(&self, _region: String) -> i64 { 825 }
+    }
+    assert_eq!(m45::quoted_total(s("TSR"), s("US"), &FakePrice, &FakeTax), Ok(21650));
+
+    println!("HEAVY_BENCHMARKS_41_45_RUST_DIFF_OK");
+}
+"#;
+    compile_and_run_rust(&tmp, driver, "HEAVY_BENCHMARKS_41_45_RUST_DIFF_OK");
 }
 
 // =========================================================================
 // 2. Tessera-Smith v2: Multi-Type Differential Fuzzer
 //    Covers Float (incl. division & negation), Unicode Strings, Map == Map,
-//    Records + `with`, Enums + `?`, Closures + Shadowing across Rust vs Bun!
+//    Records + `with`, Enums + `?`, Closures + Shadowing across Sandbox vs `rustc`!
 // =========================================================================
 
 struct Rng(u64);
@@ -383,16 +396,13 @@ fn eval_string_entry_in_sandbox(src: &str) -> String {
 
 #[test]
 fn tessera_smith_v2_120_multitype_programs_differential_fuzz() {
-    if Command::new("bun").arg("--version").output().is_err() {
-        return;
-    }
-
     const COUNT: usize = 120;
-    let tmp = std::env::temp_dir().join("tessera_smith_v2_120");
+    let tmp = std::env::temp_dir().join("tessera_smith_v2_120_rust");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("tessera_rt.rs"), emit_rust_runtime()).unwrap();
 
-    let mut runner_imports = String::new();
+    let mut mod_decls = String::from("#![allow(dead_code)]\nmod tessera_rt;\n");
     let mut runner_checks = String::new();
 
     for i in 0..COUNT {
@@ -423,46 +433,27 @@ fn tessera_smith_v2_120_multitype_programs_differential_fuzz() {
 
         let sandbox_val = eval_string_entry_in_sandbox(&src);
 
-        let ts = emit_typescript_with_options(
+        let rs = emit_rust_with_options(
             module,
             &ImportedSymbols::default(),
-            TsEmitOptions {
+            RustEmitOptions {
                 emit_contracts: false,
+                standalone: false,
             },
         );
-        fs::write(tmp.join(format!("p_{}.ts", i)), ts).unwrap();
-        runner_imports.push_str(&format!(
-            "import {{ entry as e_{} }} from \"./p_{}.ts\";\n",
-            i, i
-        ));
+        fs::write(tmp.join(format!("p_{}.rs", i)), rs).unwrap();
+        mod_decls.push_str(&format!("mod p_{};\n", i));
         runner_checks.push_str(&format!(
-            "{{ const got = e_{}(); if (got !== {:?}) {{ console.error(`SMITH_V2 MISMATCH #{}: bun=${{got}} sandbox={}`); process.exit(1); }} }}\n",
-            i, sandbox_val, i, sandbox_val
+            "    assert_eq!(p_{}::entry(), {:?}, \"SMITH_V2 MISMATCH #{}\");\n",
+            i, sandbox_val, i
         ));
     }
 
     let driver = format!(
-        "{}\n{}\nconsole.log(\"SMITH_V2_120_OF_120_EXACT_MATCH\");\n",
-        runner_imports, runner_checks
+        "{}\nfn main() {{\n{}\n    println!(\"SMITH_V2_120_OF_120_RUST_EXACT_MATCH\");\n}}\n",
+        mod_decls, runner_checks
     );
-    fs::write(tmp.join("run_smith2.ts"), driver).unwrap();
-
-    let out = Command::new("bun")
-        .arg("run")
-        .arg(tmp.join("run_smith2.ts"))
-        .output()
-        .expect("run bun smith v2");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let _ = fs::remove_dir_all(&tmp);
-
-    assert!(
-        out.status.success(),
-        "Tessera-Smith v2 caught a Rust-vs-TS miscompilation!\nSTDOUT:\n{}\nSTDERR:\n{}",
-        stdout,
-        stderr
-    );
-    assert!(stdout.contains("SMITH_V2_120_OF_120_EXACT_MATCH"));
+    compile_and_run_rust(&tmp, &driver, "SMITH_V2_120_OF_120_RUST_EXACT_MATCH");
 }
 
 // =========================================================================
@@ -1185,7 +1176,7 @@ pub fn f(a: Int) -> Int
 }
 
 #[test]
-fn nested_try_operator_positions_match_between_sandbox_and_bun() {
+fn nested_try_operator_positions_match_between_sandbox_and_rust() {
     let src = r#"module t.nested_try
 
 pub type Pair = record { a: Int, b: Int }
@@ -1221,48 +1212,26 @@ tests {
     assert!(!out.has_errors(), "Diagnostics: {:#?}", out.diagnostics);
     assert_eq!(rep.unwrap().failed_count(), 0);
 
-    if Command::new("bun").arg("--version").output().is_err() {
-        return;
-    }
-
-    let ts = emit_typescript_with_options(
+    let rs = emit_rust_with_options(
         out.module.as_ref().unwrap(),
         &ImportedSymbols::default(),
-        TsEmitOptions {
+        RustEmitOptions {
             emit_contracts: true,
+            standalone: true,
         },
     );
-    let tmp = std::env::temp_dir().join("tessera_nested_try_bun");
+    let tmp = std::env::temp_dir().join("tessera_nested_try_rust");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    fs::write(tmp.join("nested_try.ts"), ts).unwrap();
-    fs::write(
-        tmp.join("run.ts"),
-        r#"import { nested_sum } from "./nested_try.ts";
-function eq(a: unknown, b: unknown, l: string) {
-  if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${l}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`);
+    fs::write(tmp.join("nested_try.rs"), rs).unwrap();
+    let driver = r#"mod nested_try;
+fn main() {
+    assert_eq!(nested_try::nested_sum(3, 4), Ok(14));
+    assert_eq!(nested_try::nested_sum(12, 5), Ok(39));
+    assert_eq!(nested_try::nested_sum(-1, 4), Err(String::from("neg")));
+    assert_eq!(nested_try::nested_sum(3, -2), Err(String::from("neg")));
+    println!("NESTED_TRY_RUST_OK");
 }
-eq(nested_sum({ x: 3, y: 4 }), { ok: true, value: 14 }, "ok1");
-eq(nested_sum({ x: 12, y: 5 }), { ok: true, value: 39 }, "ok2");
-eq(nested_sum({ x: -1, y: 4 }), { ok: false, error: "neg" }, "err1");
-eq(nested_sum({ x: 3, y: -2 }), { ok: false, error: "neg" }, "err2");
-console.log("NESTED_TRY_BUN_OK");
-"#,
-    )
-    .unwrap();
-
-    let run = Command::new("bun")
-        .arg("run")
-        .arg(tmp.join("run.ts"))
-        .output()
-        .expect("run bun");
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    let _ = fs::remove_dir_all(&tmp);
-    assert!(
-        run.status.success() && stdout.contains("NESTED_TRY_BUN_OK"),
-        "Nested `?` Bun test failed!\nSTDOUT:\n{}\nSTDERR:\n{}",
-        stdout,
-        stderr
-    );
+"#;
+    compile_and_run_rust(&tmp, driver, "NESTED_TRY_RUST_OK");
 }

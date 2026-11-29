@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use tessera::codegen_ts::emit_typescript;
+use tessera::codegen_rust::emit_rust;
 use tessera::context::{render_audit_view, slice_context};
 use tessera::diagnostic::render_diagnostics_json;
 use tessera::editor::{delete_tile_in_file, edit_tile_in_file, EditOptions};
@@ -54,8 +54,8 @@ fn golden_examples_pass_check_test_and_fmt_roundtrip() {
         let formatted_twice = format_module(recheck.module.as_ref().unwrap());
         assert_eq!(formatted_once, formatted_twice, "Formatter must be idempotent");
 
-        let ts = emit_typescript(&module);
-        assert!(ts.contains("export "));
+        let rs = emit_rust(&module);
+        assert!(rs.contains("pub "));
     }
 }
 
@@ -439,7 +439,7 @@ fn mcp_server_jsonrpc_handles_initialize_list_and_tools() {
 }
 
 #[test]
-fn v1_order_hub_exercises_generics_lambdas_map_manifest_and_contracts_ts() {
+fn v1_order_hub_exercises_generics_lambdas_map_manifest_and_contracts_rust() {
     let dir = example_path("examples/order_hub");
     let manifest = Manifest::load_from_dir(&dir).expect("load tessera.toml");
     assert_eq!(manifest.name, "order_hub");

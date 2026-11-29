@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use tessera::codegen_ts::{emit_typescript_with_options, TsEmitOptions};
+use tessera::codegen_rust::{emit_rust_with_options, RustEmitOptions};
 use tessera::checker::ImportedSymbols;
 use tessera::context::{render_audit_view, render_slice_human, render_slice_json};
 use tessera::editor::{delete_tile_in_file, edit_tile_in_file, EditOptions};
@@ -33,7 +33,7 @@ fn print_usage() {
          \x20 tessera edit        <file.tsr> <tile> (--source <code> | --file <snip.tsr>) [--project <dir>] [--force]\n\
          \x20 tessera delete-tile <file.tsr> <tile> [--project <dir>] [--force]\n\
          \x20 tessera fmt         <file.tsr> [--write]\n\
-         \x20 tessera build       <file|dir> --target ts [-o <out.ts|out_dir>] [--contracts]\n\
+         \x20 tessera build       <file|dir> [--target rust] [-o <out.rs|out_dir>] [--contracts]\n\
          \x20 tessera grammar     [--format gbnf|ebnf]\n\
          \x20 tessera bench       <file|dir>\n\
          \x20 tessera lsp         [--root <dir>]\n\
@@ -400,9 +400,22 @@ fn main() {
             } else {
                 None
             };
+            let target = flag_value(&args[2..], "--target")
+                .or_else(|| manifest.as_ref().map(|m| m.target.as_str()))
+                .unwrap_or("rust");
+            if !matches!(target, "rust" | "rs") {
+                eprintln!(
+                    "error: unsupported build target `{}` (supported: `rust`).",
+                    target
+                );
+                process::exit(2);
+            }
             let emit_contracts = args.iter().any(|a| a == "--contracts")
                 || manifest.as_ref().is_some_and(|m| m.emit_contracts);
-            let opts = TsEmitOptions { emit_contracts };
+            let opts = RustEmitOptions {
+                emit_contracts,
+                standalone: !p.is_dir(),
+            };
             let proj = load_project_or_exit(path);
             let check = proj.check_all();
             if check.has_errors() {
@@ -419,10 +432,10 @@ fn main() {
                     .map(|m| p.join(&m.out_dir))
                     .unwrap_or_else(|| PathBuf::from("dist"));
                 let out_dir = out_opt.map(PathBuf::from).unwrap_or(default_out);
-                match proj.build_typescript_dir_with_options(&out_dir, opts) {
+                match proj.build_rust_dir_with_options(&out_dir, opts) {
                     Ok(files) => {
                         for f in files {
-                            println!("Built TypeScript ESM -> `{}`", f.display());
+                            println!("Built Rust module -> `{}`", f.display());
                         }
                     }
                     Err(e) => {
@@ -431,15 +444,15 @@ fn main() {
                     }
                 }
             } else if let Some(m) = proj.modules.first().and_then(|lm| lm.module.as_ref()) {
-                let ts = emit_typescript_with_options(m, &ImportedSymbols::default(), opts);
+                let rs = emit_rust_with_options(m, &ImportedSymbols::default(), opts);
                 if let Some(op) = out_opt {
-                    if let Err(e) = fs::write(op, ts) {
+                    if let Err(e) = fs::write(op, rs) {
                         eprintln!("error: failed to write `{}`: {}", op, e);
                         process::exit(2);
                     }
-                    println!("Built TypeScript target -> `{}`", op);
+                    println!("Built Rust target -> `{}`", op);
                 } else {
-                    print!("{}", ts);
+                    print!("{}", rs);
                 }
             }
         }

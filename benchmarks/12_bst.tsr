@@ -1,6 +1,6 @@
 module bench.bst
 
-// Recursive generic ADT! Stress-tests checker, eval, fmt, and TS codegen on `Tree<T>`.
+// Recursive generic ADT! Stress-tests checker, eval, fmt, and Rust codegen (auto-boxed recursion) on `Tree<T>`.
 pub type Tree<T> = enum {
   Empty,
   Node(val: T, left: Tree<T>, right: Tree<T>),
