@@ -4,6 +4,18 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::ast::*;
 use crate::checker::ImportedSymbols;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrencyMode {
+    /// Multi-threaded structured concurrency via `std::thread::scope` (default).
+    Threads,
+    /// Single-threaded sequential evaluation (used for `wasm32-unknown-unknown`).
+    Sequential,
+    /// Async Rust lowering: effect traits return `TsrFuture<'_, R>`, effectful functions
+    /// compile to `async fn`, and `parallel { ... }` polls all branches concurrently on any
+    /// Rust async executor (Tokio, async-std, smol, or zero-dep `tsr_block_on`).
+    Async,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RustEmitOptions {
     pub emit_contracts: bool,
@@ -31,18 +43,115 @@ pub fn rust_module_ident(path: &[String]) -> String {
 pub fn emit_rust_runtime() -> &'static str {
     r#"#![allow(unused_variables, dead_code, unused_parens, non_snake_case, non_camel_case_types, unused_imports, unused_mut)]
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-/// Immutable value-semantic Map supporting any `Clone + PartialEq` key (including Float, Newtype, Record, Enum).
+/// Zero-dependency total ordering trait implemented for every Tessera value type
+/// (including finite `f64`, `newtype`, `record`, `enum`, `Vec`, `TsrMap`, and closures),
+/// enabling $O(\log n)$ `BTreeMap` indexing with 100% deterministic sandbox parity.
+pub trait TsrOrd {
+    fn tsr_cmp(&self, other: &Self) -> Ordering;
+}
+
+impl TsrOrd for i64 {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+impl TsrOrd for bool {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+impl TsrOrd for String {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+impl TsrOrd for () {
+    fn tsr_cmp(&self, _other: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+impl TsrOrd for f64 {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        let a = if *self == 0.0 { 0.0 } else { *self };
+        let b = if *other == 0.0 { 0.0 } else { *other };
+        a.total_cmp(&b)
+    }
+}
+impl<T: TsrOrd> TsrOrd for Box<T> {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        (**self).tsr_cmp(&**other)
+    }
+}
+impl<T: TsrOrd> TsrOrd for Vec<T> {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.iter().zip(other.iter()) {
+            match a.tsr_cmp(b) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        self.len().cmp(&other.len())
+    }
+}
+impl<T: TsrOrd> TsrOrd for Option<T> {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => a.tsr_cmp(b),
+        }
+    }
+}
+impl<T: TsrOrd, E: TsrOrd> TsrOrd for Result<T, E> {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Ok(a), Ok(b)) => a.tsr_cmp(b),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(a), Err(b)) => a.tsr_cmp(b),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TsrKey<K>(pub K);
+
+impl<K: TsrOrd> PartialEq for TsrKey<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.tsr_cmp(&other.0) == Ordering::Equal
+    }
+}
+impl<K: TsrOrd> Eq for TsrKey<K> {}
+impl<K: TsrOrd> PartialOrd for TsrKey<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<K: TsrOrd> Ord for TsrKey<K> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.tsr_cmp(&other.0)
+    }
+}
+
+/// Immutable value-semantic Map backed by copy-on-write `Arc<BTreeMap<TsrKey<K>, V>>`:
+/// O(log n) lookup/update, zero-clone in-place mutation when uniquely owned, and
+/// deterministic sorted iteration matching the Tessera sandbox 1:1.
 #[derive(Debug, Clone)]
 pub struct TsrMap<K, V> {
-    pub entries: Vec<(K, V)>,
+    pub entries: Arc<BTreeMap<TsrKey<K>, V>>,
 }
 
 impl<K, V> TsrMap<K, V> {
     pub fn empty() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Arc::new(BTreeMap::new()),
+        }
     }
 
     pub fn len(&self) -> i64 {
@@ -53,31 +162,38 @@ impl<K, V> TsrMap<K, V> {
     where
         K: Clone,
     {
-        self.entries.iter().map(|(k, _)| k.clone()).collect()
+        self.entries.keys().map(|k| k.0.clone()).collect()
     }
 
     pub fn values(&self) -> Vec<V>
     where
         V: Clone,
     {
-        self.entries.iter().map(|(_, v)| v.clone()).collect()
+        self.entries.values().cloned().collect()
     }
 }
 
-impl<K: PartialEq, V> TsrMap<K, V> {
-    pub fn get_ref(&self, key: &K) -> Option<&V> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+impl<K: TsrOrd, V> TsrMap<K, V> {
+    pub fn get_ref(&self, key: &K) -> Option<&V>
+    where
+        K: Clone,
+    {
+        self.entries.get(&TsrKey(key.clone()))
     }
 
     pub fn get(&self, key: &K) -> Option<V>
     where
+        K: Clone,
         V: Clone,
     {
         self.get_ref(key).cloned()
     }
 
-    pub fn has(&self, key: &K) -> bool {
-        self.entries.iter().any(|(k, _)| k == key)
+    pub fn has(&self, key: &K) -> bool
+    where
+        K: Clone,
+    {
+        self.entries.contains_key(&TsrKey(key.clone()))
     }
 
     pub fn set(&self, key: K, value: V) -> Self
@@ -85,13 +201,21 @@ impl<K: PartialEq, V> TsrMap<K, V> {
         K: Clone,
         V: Clone,
     {
-        let mut next = self.entries.clone();
-        if let Some(slot) = next.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
-        } else {
-            next.push((key, value));
+        let mut next = (*self.entries).clone();
+        next.insert(TsrKey(key), value);
+        Self {
+            entries: Arc::new(next),
         }
-        Self { entries: next }
+    }
+
+    /// Copy-on-write owned insert: mutates in place in O(log n) when refcount == 1.
+    pub fn into_set(mut self, key: K, value: V) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        Arc::make_mut(&mut self.entries).insert(TsrKey(key), value);
+        self
     }
 
     pub fn remove(&self, key: &K) -> Self
@@ -99,24 +223,46 @@ impl<K: PartialEq, V> TsrMap<K, V> {
         K: Clone,
         V: Clone,
     {
-        let next = self
-            .entries
-            .iter()
-            .filter(|(k, _)| k != key)
-            .cloned()
-            .collect();
-        Self { entries: next }
+        let mut next = (*self.entries).clone();
+        next.remove(&TsrKey(key.clone()));
+        Self {
+            entries: Arc::new(next),
+        }
+    }
+
+    /// Copy-on-write owned remove: mutates in place in O(log n) when refcount == 1.
+    pub fn into_remove(mut self, key: K) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        Arc::make_mut(&mut self.entries).remove(&TsrKey(key));
+        self
     }
 }
 
-impl<K: PartialEq, V: PartialEq> PartialEq for TsrMap<K, V> {
+impl<K: TsrOrd, V: PartialEq> PartialEq for TsrMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        if self.entries.len() != other.entries.len() {
-            return false;
+        if Arc::ptr_eq(&self.entries, &other.entries) {
+            return true;
         }
-        self.entries
-            .iter()
-            .all(|(k, v)| other.get_ref(k) == Some(v))
+        *self.entries == *other.entries
+    }
+}
+
+impl<K: TsrOrd, V: TsrOrd> TsrOrd for TsrMap<K, V> {
+    fn tsr_cmp(&self, other: &Self) -> Ordering {
+        for ((k1, v1), (k2, v2)) in self.entries.iter().zip(other.entries.iter()) {
+            match k1.0.tsr_cmp(&k2.0) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+            match v1.tsr_cmp(v2) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        self.entries.len().cmp(&other.entries.len())
     }
 }
 
@@ -145,6 +291,12 @@ macro_rules! __tsr_define_fn {
         impl<$($T,)* R> PartialEq for $name<$($T,)* R> {
             fn eq(&self, other: &Self) -> bool {
                 Arc::ptr_eq(&self.0, &other.0)
+            }
+        }
+        impl<$($T,)* R> TsrOrd for $name<$($T,)* R> {
+            fn tsr_cmp(&self, other: &Self) -> Ordering {
+                (Arc::as_ptr(&self.0) as *const () as usize)
+                    .cmp(&(Arc::as_ptr(&other.0) as *const () as usize))
             }
         }
     };
@@ -387,17 +539,17 @@ pub fn tsr_map_keys<K: Clone, V>(map: TsrMap<K, V>) -> Vec<K> {
 pub fn tsr_map_values<K, V: Clone>(map: TsrMap<K, V>) -> Vec<V> {
     map.values()
 }
-pub fn tsr_map_set<K: Clone + PartialEq, V: Clone>(map: TsrMap<K, V>, key: K, value: V) -> TsrMap<K, V> {
-    map.set(key, value)
+pub fn tsr_map_set<K: Clone + TsrOrd, V: Clone>(map: TsrMap<K, V>, key: K, value: V) -> TsrMap<K, V> {
+    map.into_set(key, value)
 }
-pub fn tsr_map_get<K: PartialEq, V: Clone>(map: TsrMap<K, V>, key: K) -> Option<V> {
-    map.get(&key)
+pub fn tsr_map_get<K: TsrOrd, V: Clone>(map: TsrMap<K, V>, key: K) -> Option<V> {
+    map.entries.get(&TsrKey(key)).cloned()
 }
-pub fn tsr_map_has<K: PartialEq, V>(map: TsrMap<K, V>, key: K) -> bool {
-    map.has(&key)
+pub fn tsr_map_has<K: TsrOrd, V>(map: TsrMap<K, V>, key: K) -> bool {
+    map.entries.contains_key(&TsrKey(key))
 }
-pub fn tsr_map_remove<K: Clone + PartialEq, V: Clone>(map: TsrMap<K, V>, key: K) -> TsrMap<K, V> {
-    map.remove(&key)
+pub fn tsr_map_remove<K: Clone + TsrOrd, V: Clone>(map: TsrMap<K, V>, key: K) -> TsrMap<K, V> {
+    map.into_remove(key)
 }
 
 // --- String / Int / Option / Result stdlib ---
@@ -466,6 +618,60 @@ pub fn tsr_result_map<T, U, E>(res: Result<T, E>, f: impl Fn(T) -> U) -> Result<
 pub fn tsr_result_map_err<T, E, F>(res: Result<T, E>, f: impl Fn(E) -> F) -> Result<T, F> {
     res.map_err(f)
 }
+
+// --- Zero-dependency Async Runtime Helpers (for `--concurrency async`) ---
+pub type TsrFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub fn tsr_ready<T: Send + 'static>(val: T) -> TsrFuture<'static, T> {
+    Box::pin(async move { val })
+}
+
+pub struct TsrPollFn<F>(pub F);
+
+impl<T, F> std::future::Future for TsrPollFn<F>
+where
+    F: FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T> + Unpin,
+{
+    type Output = T;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        (self.0)(cx)
+    }
+}
+
+pub fn tsr_poll_fn<T, F>(f: F) -> TsrPollFn<F>
+where
+    F: FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T> + Unpin,
+{
+    TsrPollFn(f)
+}
+
+struct __TsrThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for __TsrThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Zero-dependency, 100%-safe single-future executor for driving async Tessera functions without Tokio.
+pub fn tsr_block_on<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = Box::pin(fut);
+    let waker = std::task::Waker::from(Arc::new(__TsrThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(v) => return v,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
 "#
 }
 
@@ -486,11 +692,35 @@ pub fn emit_rust_with_options<'a>(
     imports: &ImportedSymbols<'a>,
     opts: RustEmitOptions,
 ) -> String {
-    let mut emitter = RustEmitter::new(module, imports, opts);
+    emit_rust_with_concurrency(module, imports, opts, ConcurrencyMode::Threads)
+}
+
+/// Emit Rust source with explicit concurrency lowering (`Threads`, `Sequential`, or `Async`).
+pub fn emit_rust_with_concurrency<'a>(
+    module: &'a ModuleFile,
+    imports: &ImportedSymbols<'a>,
+    opts: RustEmitOptions,
+    concurrency: ConcurrencyMode,
+) -> String {
+    let mut emitter = RustEmitter::new(module, imports, opts, concurrency);
     emitter.emit_module()
 }
 
-const GENERIC_BOUNDS: &str = "Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static";
+/// Emit Rust source tailored for single-threaded `wasm32-unknown-unknown` targets
+/// (lowers `parallel { ... }` blocks to deterministic sequential evaluation without OS threads).
+pub fn emit_rust_for_wasm<'a>(
+    module: &'a ModuleFile,
+    imports: &ImportedSymbols<'a>,
+    emit_contracts: bool,
+) -> String {
+    let opts = RustEmitOptions {
+        emit_contracts,
+        standalone: false,
+    };
+    emit_rust_with_concurrency(module, imports, opts, ConcurrencyMode::Sequential)
+}
+
+const GENERIC_BOUNDS: &str = "Clone + PartialEq + TsrOrd + std::fmt::Debug + Send + Sync + 'static";
 
 struct RustEmitter<'a> {
     module: &'a ModuleFile,
@@ -500,6 +730,12 @@ struct RustEmitter<'a> {
     /// Set of `(enum_name, variant_name, field_name)` that must be `Box<T>` to break recursive enum cycles.
     boxed_fields: HashSet<(String, String, String)>,
     opts: RustEmitOptions,
+    /// Concurrency lowering strategy (`Threads`, `Sequential`, or `Async`).
+    concurrency: ConcurrencyMode,
+    /// Whether the currently emitted function is an `async fn`.
+    current_fn_is_async: Cell<bool>,
+    /// Name of the currently emitted function (for boxing self-recursive async calls).
+    current_fn_name: RefCell<String>,
     /// Lexical scopes of active local variables -> optional inferred `TypeRef`.
     scopes: RefCell<Vec<HashMap<String, Option<TypeRef>>>>,
     /// Active function's declared effect names (sorted).
@@ -510,7 +746,12 @@ struct RustEmitter<'a> {
 }
 
 impl<'a> RustEmitter<'a> {
-    fn new(module: &'a ModuleFile, imports: &ImportedSymbols<'a>, opts: RustEmitOptions) -> Self {
+    fn new(
+        module: &'a ModuleFile,
+        imports: &ImportedSymbols<'a>,
+        opts: RustEmitOptions,
+        concurrency: ConcurrencyMode,
+    ) -> Self {
         let mut types = imports.types.clone();
         let mut effects = imports.effects.clone();
         let mut fns = imports.fns.clone();
@@ -535,6 +776,9 @@ impl<'a> RustEmitter<'a> {
             fns,
             boxed_fields,
             opts,
+            concurrency,
+            current_fn_is_async: Cell::new(false),
+            current_fn_name: RefCell::new(String::new()),
             scopes: RefCell::new(Vec::new()),
             current_effects: RefCell::new(BTreeSet::new()),
             current_type_params: RefCell::new(HashSet::new()),
@@ -779,6 +1023,10 @@ impl<'a> RustEmitter<'a> {
                     ));
                 }
                 out.push_str(&format!("  {} {{ value }}\n}}\n", tname));
+                out.push_str(&format!(
+                    "impl{} TsrOrd for {}{} {{\n  fn tsr_cmp(&self, other: &Self) -> std::cmp::Ordering {{\n    self.value.tsr_cmp(&other.value)\n  }}\n}}\n",
+                    tparams_decl, tname, tparams_use
+                ));
                 out
             }
             TypeDef::Record { fields, invariant } => {
@@ -794,6 +1042,18 @@ impl<'a> RustEmitter<'a> {
                     ));
                 }
                 out.push_str("}\n");
+                out.push_str(&format!(
+                    "impl{} TsrOrd for {}{} {{\n  fn tsr_cmp(&self, other: &Self) -> std::cmp::Ordering {{\n    let _ = other;\n",
+                    tparams_decl, tname, tparams_use
+                ));
+                for f in fields {
+                    let fn_id = escape_rust_ident(&f.name);
+                    out.push_str(&format!(
+                        "    match self.{}.tsr_cmp(&other.{}) {{\n      std::cmp::Ordering::Equal => {{}}\n      ord => return ord,\n    }}\n",
+                        fn_id, fn_id
+                    ));
+                }
+                out.push_str("    std::cmp::Ordering::Equal\n  }\n}\n");
                 if let Some(inv) = invariant {
                     self.reset_fn_scope(&t.type_params, BTreeSet::new());
                     out.push_str(&format!(
@@ -841,6 +1101,57 @@ impl<'a> RustEmitter<'a> {
                     }
                 }
                 out.push_str("}\n");
+                out.push_str(&format!(
+                    "impl{} TsrOrd for {}{} {{\n  fn tsr_cmp(&self, other: &Self) -> std::cmp::Ordering {{\n",
+                    tparams_decl, tname, tparams_use
+                ));
+                out.push_str("    let __disc = |v: &Self| -> usize {\n      match v {\n");
+                for (i, v) in variants.iter().enumerate() {
+                    let vname = escape_rust_ident(&v.name);
+                    if v.fields.is_empty() {
+                        out.push_str(&format!("        {}::{} => {},\n", tname, vname, i));
+                    } else {
+                        out.push_str(&format!("        {}::{} {{ .. }} => {},\n", tname, vname, i));
+                    }
+                }
+                out.push_str("      }\n    };\n");
+                out.push_str("    match __disc(self).cmp(&__disc(other)) {\n      std::cmp::Ordering::Equal => {}\n      ord => return ord,\n    }\n");
+                out.push_str("    match (self, other) {\n");
+                for v in variants {
+                    if v.fields.is_empty() {
+                        continue;
+                    }
+                    let vname = escape_rust_ident(&v.name);
+                    let lhs_pats: Vec<String> = v
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, f)| format!("{}: __a_{}", escape_rust_ident(&f.name), fi))
+                        .collect();
+                    let rhs_pats: Vec<String> = v
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, f)| format!("{}: __b_{}", escape_rust_ident(&f.name), fi))
+                        .collect();
+                    out.push_str(&format!(
+                        "      ({}::{} {{ {} }}, {}::{} {{ {} }}) => {{\n",
+                        tname,
+                        vname,
+                        lhs_pats.join(", "),
+                        tname,
+                        vname,
+                        rhs_pats.join(", ")
+                    ));
+                    for fi in 0..v.fields.len() {
+                        out.push_str(&format!(
+                            "        match __a_{}.tsr_cmp(__b_{}) {{\n          std::cmp::Ordering::Equal => {{}}\n          ord => return ord,\n        }}\n",
+                            fi, fi
+                        ));
+                    }
+                    out.push_str("        std::cmp::Ordering::Equal\n      }\n");
+                }
+                out.push_str("      _ => std::cmp::Ordering::Equal,\n    }\n  }\n}\n");
                 out
             }
         }
@@ -854,17 +1165,31 @@ impl<'a> RustEmitter<'a> {
                 .iter()
                 .map(|p| format!("{}: {}", escape_rust_ident(&p.name), self.rs_type(&p.ty)))
                 .collect();
-            let params_str = if ps.is_empty() {
-                "&self".to_string()
+            if self.concurrency == ConcurrencyMode::Async {
+                let params_str = if ps.is_empty() {
+                    "&'__tsr_a self".to_string()
+                } else {
+                    format!("&'__tsr_a self, {}", ps.join(", "))
+                };
+                out.push_str(&format!(
+                    "  fn {}<'__tsr_a>({}) -> TsrFuture<'__tsr_a, {}>;\n",
+                    escape_rust_ident(&op.name),
+                    params_str,
+                    self.rs_type(&op.return_type)
+                ));
             } else {
-                format!("&self, {}", ps.join(", "))
-            };
-            out.push_str(&format!(
-                "  fn {}({}) -> {};\n",
-                escape_rust_ident(&op.name),
-                params_str,
-                self.rs_type(&op.return_type)
-            ));
+                let params_str = if ps.is_empty() {
+                    "&self".to_string()
+                } else {
+                    format!("&self, {}", ps.join(", "))
+                };
+                out.push_str(&format!(
+                    "  fn {}({}) -> {};\n",
+                    escape_rust_ident(&op.name),
+                    params_str,
+                    self.rs_type(&op.return_type)
+                ));
+            }
         }
         out.push_str("}\n");
         out
@@ -875,6 +1200,9 @@ impl<'a> RustEmitter<'a> {
         for u in &f.uses {
             eff_names.insert(u.effect.clone());
         }
+        let is_async = self.concurrency == ConcurrencyMode::Async && !eff_names.is_empty();
+        self.current_fn_is_async.set(is_async);
+        *self.current_fn_name.borrow_mut() = f.name.clone();
         self.reset_fn_scope(&f.type_params, eff_names.clone());
         for p in &f.params {
             self.bind_var(&p.name, Some(p.ty.clone()));
@@ -891,14 +1219,111 @@ impl<'a> RustEmitter<'a> {
 
         let tparams = self.emit_type_params_decl(&f.type_params);
         let ret_rs = self.rs_type(&f.return_type);
-        let mut out = format!(
-            "{}fn {}{}({}) -> {} {{\n",
+        let async_kw = if is_async { "async " } else { "" };
+
+        // Check if we need runtime `ensures` postcondition wrapper
+        let pure_ensures: Option<(&str, Vec<&Expr>)> = if self.opts.emit_contracts {
+            f.ensures.as_ref().and_then(|ens| {
+                let preds: Vec<&Expr> = ens
+                    .predicates
+                    .iter()
+                    .filter(|p| !expr_uses_trace_pred(p))
+                    .collect();
+                if preds.is_empty() {
+                    None
+                } else {
+                    Some((ens.result_binding.as_str(), preds))
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut out = String::new();
+        if is_async && pure_ensures.is_some() {
+            // Emit private async helper so `return` / `?` / `.await` work seamlessly before checking `ensures`!
+            let helper_name = format!("__tsr_body_{}", escape_rust_ident(&f.name));
+            out.push_str(&format!(
+                "async fn {}{}({}) -> {} {{\n",
+                helper_name,
+                tparams,
+                sig_params.join(", "),
+                ret_rs
+            ));
+            out.push_str(&self.emit_block_body(&f.body, 1, Some(&f.return_type)));
+            out.push_str("}\n");
+
+            out.push_str(&format!(
+                "{}async fn {}{}({}) -> {} {{\n",
+                vis,
+                escape_rust_ident(&f.name),
+                tparams,
+                sig_params.join(", "),
+                ret_rs
+            ));
+            for p in &f.params {
+                if let Some(pred) = &p.refinement {
+                    out.push_str(&format!(
+                        "  assert!({}, \"E0404_REFINEMENT_VIOLATION: parameter `{}` refinement failed in `{}`\");\n",
+                        self.emit_expr(pred, None),
+                        p.name,
+                        f.name
+                    ));
+                }
+            }
+            for req in &f.requires {
+                out.push_str(&format!(
+                    "  assert!({}, \"E0402_CONTRACT_VIOLATION: precondition `requires` failed in `{}`\");\n",
+                    self.emit_expr(req, None),
+                    f.name
+                ));
+            }
+            let (res_binding, pure_preds) = pure_ensures.unwrap();
+            let res_ident = escape_rust_ident(res_binding);
+            let mut forward_args: Vec<String> = f
+                .params
+                .iter()
+                .map(|p| format!("{}.clone()", escape_rust_ident(&p.name)))
+                .collect();
+            for eff in &eff_names {
+                forward_args.push(format!("cap_{}", eff));
+            }
+            let turbofish = if f.type_params.is_empty() {
+                String::new()
+            } else {
+                format!("::{}", self.emit_type_params_use(&f.type_params))
+            };
+            out.push_str(&format!(
+                "  let {}: {} = {}{}({}).await;\n",
+                res_ident,
+                ret_rs,
+                helper_name,
+                turbofish,
+                forward_args.join(", ")
+            ));
+            self.push_scope();
+            self.bind_var(res_binding, Some(f.return_type.clone()));
+            for pred in pure_preds {
+                out.push_str(&format!(
+                    "  assert!({}, \"E0402_CONTRACT_VIOLATION: postcondition `ensures` failed in `{}`\");\n",
+                    self.emit_expr(pred, None),
+                    f.name
+                ));
+            }
+            self.pop_scope();
+            out.push_str(&format!("  {}\n}}\n", res_ident));
+            return out;
+        }
+
+        out.push_str(&format!(
+            "{}{}fn {}{}({}) -> {} {{\n",
             vis,
+            async_kw,
             escape_rust_ident(&f.name),
             tparams,
             sig_params.join(", "),
             ret_rs
-        );
+        ));
 
         for p in &f.params {
             if let Some(pred) = &p.refinement {
@@ -918,32 +1343,23 @@ impl<'a> RustEmitter<'a> {
             ));
         }
 
-        if self.opts.emit_contracts {
-            if let Some(ens) = &f.ensures {
-                let pure_preds: Vec<&Expr> = ens
-                    .predicates
-                    .iter()
-                    .filter(|p| !expr_uses_trace_pred(p))
-                    .collect();
-                if !pure_preds.is_empty() {
-                    let res_ident = escape_rust_ident(&ens.result_binding);
-                    out.push_str(&format!("  let {}: {} = (|| -> {} {{\n", res_ident, ret_rs, ret_rs));
-                    out.push_str(&self.emit_block_body(&f.body, 2, Some(&f.return_type)));
-                    out.push_str("  })();\n");
-                    self.push_scope();
-                    self.bind_var(&ens.result_binding, Some(f.return_type.clone()));
-                    for pred in pure_preds {
-                        out.push_str(&format!(
-                            "  assert!({}, \"E0402_CONTRACT_VIOLATION: postcondition `ensures` failed in `{}`\");\n",
-                            self.emit_expr(pred, None),
-                            f.name
-                        ));
-                    }
-                    self.pop_scope();
-                    out.push_str(&format!("  {}\n}}\n", res_ident));
-                    return out;
-                }
+        if let Some((res_binding, pure_preds)) = pure_ensures {
+            let res_ident = escape_rust_ident(res_binding);
+            out.push_str(&format!("  let {}: {} = (|| -> {} {{\n", res_ident, ret_rs, ret_rs));
+            out.push_str(&self.emit_block_body(&f.body, 2, Some(&f.return_type)));
+            out.push_str("  })();\n");
+            self.push_scope();
+            self.bind_var(res_binding, Some(f.return_type.clone()));
+            for pred in pure_preds {
+                out.push_str(&format!(
+                    "  assert!({}, \"E0402_CONTRACT_VIOLATION: postcondition `ensures` failed in `{}`\");\n",
+                    self.emit_expr(pred, None),
+                    f.name
+                ));
             }
+            self.pop_scope();
+            out.push_str(&format!("  {}\n}}\n", res_ident));
+            return out;
         }
 
         out.push_str(&self.emit_block_body(&f.body, 1, Some(&f.return_type)));
@@ -1248,6 +1664,10 @@ impl<'a> RustEmitter<'a> {
                 Some(v) => format!("return {}", self.emit_expr(v, expected)),
                 None => "return".into(),
             },
+            ExprKind::Todo(msg) => match msg {
+                Some(m) => format!("todo!({:?})", m),
+                None => "todo!()".into(),
+            },
             ExprKind::Parallel { branches } => {
                 let pid = self.next_id();
                 let sname = format!("__Parallel_{}", pid);
@@ -1257,25 +1677,88 @@ impl<'a> RustEmitter<'a> {
                     .enumerate()
                     .map(|(i, (k, _, _))| format!("{}: T{}", escape_rust_ident(k), i))
                     .collect();
-                let mut out = format!(
-                    "{{\n  #[derive(Debug, Clone, PartialEq)]\n  struct {}<{}> {{ {} }}\n  std::thread::scope(|__tsr_s| {{\n",
-                    sname,
-                    tparams.join(", "),
-                    fields.join(", ")
-                );
-                let mut handles = Vec::new();
-                for (k, bexpr, _) in branches {
-                    let h = format!("__h_{}_{}", pid, escape_rust_ident(k));
-                    let b_rs = self.emit_expr(bexpr, None);
-                    out.push_str(&format!("    let {} = __tsr_s.spawn(|| {});\n", h, b_rs));
-                    handles.push((k.clone(), h));
+                match self.concurrency {
+                    ConcurrencyMode::Sequential => {
+                        let mut out = format!(
+                            "{{\n  #[derive(Debug, Clone, PartialEq)]\n  struct {}<{}> {{ {} }}\n",
+                            sname,
+                            tparams.join(", "),
+                            fields.join(", ")
+                        );
+                        let mut vars = Vec::new();
+                        for (k, bexpr, _) in branches {
+                            let v = format!("__v_{}_{}", pid, escape_rust_ident(k));
+                            let b_rs = self.emit_expr(bexpr, None);
+                            out.push_str(&format!("  let {} = {};\n", v, b_rs));
+                            vars.push((k.clone(), v));
+                        }
+                        let inits: Vec<String> = vars
+                            .into_iter()
+                            .map(|(k, v)| format!("{}: {}", escape_rust_ident(&k), v))
+                            .collect();
+                        out.push_str(&format!("  {} {{ {} }}\n}}", sname, inits.join(", ")));
+                        out
+                    }
+                    ConcurrencyMode::Async if self.current_fn_is_async.get() => {
+                        let mut out = format!(
+                            "{{\n  #[derive(Debug, Clone, PartialEq)]\n  struct {}<{}> {{ {} }}\n",
+                            sname,
+                            tparams.join(", "),
+                            fields.join(", ")
+                        );
+                        let mut fnames = Vec::new();
+                        for (i, (k, bexpr, _)) in branches.iter().enumerate() {
+                            let fname = format!("__f_{}_{}", pid, i);
+                            let rname = format!("__r_{}_{}", pid, i);
+                            let b_rs = self.emit_expr(bexpr, None);
+                            out.push_str(&format!(
+                                "  let mut {} = Box::pin(async {{ {} }});\n  let mut {} = None;\n",
+                                fname, b_rs, rname
+                            ));
+                            fnames.push((k.clone(), fname, rname));
+                        }
+                        out.push_str("  tsr_poll_fn(move |__tsr_cx| {\n    let mut __tsr_done = true;\n");
+                        for (_, fname, rname) in &fnames {
+                            out.push_str(&format!(
+                                "    if {}.is_none() {{\n      match std::future::Future::poll({}.as_mut(), __tsr_cx) {{\n        std::task::Poll::Ready(__v) => {} = Some(__v),\n        std::task::Poll::Pending => __tsr_done = false,\n      }}\n    }}\n",
+                                rname, fname, rname
+                            ));
+                        }
+                        let inits: Vec<String> = fnames
+                            .iter()
+                            .map(|(k, _, rname)| {
+                                format!("{}: {}.take().unwrap()", escape_rust_ident(k), rname)
+                            })
+                            .collect();
+                        out.push_str(&format!(
+                            "    if __tsr_done {{\n      std::task::Poll::Ready({} {{ {} }})\n    }} else {{\n      std::task::Poll::Pending\n    }}\n  }}).await\n}}",
+                            sname,
+                            inits.join(", ")
+                        ));
+                        out
+                    }
+                    ConcurrencyMode::Threads | ConcurrencyMode::Async => {
+                        let mut out = format!(
+                            "{{\n  #[derive(Debug, Clone, PartialEq)]\n  struct {}<{}> {{ {} }}\n  std::thread::scope(|__tsr_s| {{\n",
+                            sname,
+                            tparams.join(", "),
+                            fields.join(", ")
+                        );
+                        let mut handles = Vec::new();
+                        for (k, bexpr, _) in branches {
+                            let h = format!("__h_{}_{}", pid, escape_rust_ident(k));
+                            let b_rs = self.emit_expr(bexpr, None);
+                            out.push_str(&format!("    let {} = __tsr_s.spawn(|| {});\n", h, b_rs));
+                            handles.push((k.clone(), h));
+                        }
+                        let inits: Vec<String> = handles
+                            .into_iter()
+                            .map(|(k, h)| format!("{}: {}.join().unwrap()", escape_rust_ident(&k), h))
+                            .collect();
+                        out.push_str(&format!("    {} {{ {} }}\n  }})\n}}", sname, inits.join(", ")));
+                        out
+                    }
                 }
-                let inits: Vec<String> = handles
-                    .into_iter()
-                    .map(|(k, h)| format!("{}: {}.join().unwrap()", escape_rust_ident(&k), h))
-                    .collect();
-                out.push_str(&format!("    {} {{ {} }}\n  }})\n}}", sname, inits.join(", ")));
-                out
             }
         }
     }
@@ -1464,7 +1947,14 @@ impl<'a> RustEmitter<'a> {
                 for eff in effs {
                     call_args.push(format!("cap_{}", eff));
                 }
-                return format!("{}({})", escape_rust_ident(name), call_args.join(", "));
+                let call = format!("{}({})", escape_rust_ident(name), call_args.join(", "));
+                if self.concurrency == ConcurrencyMode::Async && !target_fn.uses.is_empty() {
+                    if self.current_fn_name.borrow().as_str() == name.as_str() {
+                        return format!("Box::pin({}).await", call);
+                    }
+                    return format!("{}.await", call);
+                }
+                return call;
             }
         }
 
@@ -1485,12 +1975,16 @@ impl<'a> RustEmitter<'a> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        return format!(
+                        let eff_call = format!(
                             "cap_{}.{}({})",
                             ns,
                             escape_rust_ident(field),
                             call_args.join(", ")
                         );
+                        if self.current_fn_is_async.get() {
+                            return format!("{}.await", eff_call);
+                        }
+                        return eff_call;
                     }
                     if let Some(td) = self.types.get(ns).copied() {
                         if let TypeDef::Enum { variants } = &td.def {
@@ -2088,7 +2582,7 @@ fn unify_type_refs(
 
 /// Detect every enum variant field that can directly (without `List`/`Map` heap indirection)
 /// reach back to its enclosing enum, and mark it to be emitted as `Box<T>`.
-fn compute_boxed_enum_fields(types: &HashMap<String, &TypeTile>) -> HashSet<(String, String, String)> {
+pub(crate) fn compute_boxed_enum_fields(types: &HashMap<String, &TypeTile>) -> HashSet<(String, String, String)> {
     let mut boxed = HashSet::new();
     for (ename, td) in types {
         if let TypeDef::Enum { variants } = &td.def {

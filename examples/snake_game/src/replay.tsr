@@ -1,0 +1,264 @@
+module snake.replay
+
+import snake.model.{
+  BoardConfig,
+  CrashReason,
+  Direction,
+  GameStatus,
+  Point,
+  SnakeState,
+  TurnInput,
+  body_without_tail,
+  direction_name,
+  free_cells,
+  in_bounds,
+  new_game,
+  render_board_ascii,
+  resolve_direction,
+  snake_head,
+  state_invariants_hold,
+  step_point,
+}
+import snake.engine.{ choose_autopilot_move }
+
+// Tessera v1.0 Snake Game — Pure Deterministic Replay Telemetry, Map Histograms, and Parallel Bot Arena
+
+pub type BotStrategy = enum {
+  Greedy,
+  Cautious,
+}
+
+pub type ReplayReport = record {
+  strategy: BotStrategy,
+  final_state: SnakeState,
+  frames: List<String>,
+  dir_counts: Map<String, Int>,
+  foods_eaten: Int,
+} where foods_eaten >= 0
+
+pub type ArenaComparison = record {
+  greedy: ReplayReport,
+  cautious: ReplayReport,
+  winner_label: String,
+}
+
+fn next_lcg(seed: Int) -> Int {
+  let raw = (seed * 1103515245 + 12345) % 2147483647
+  return Int.abs(raw)
+}
+
+fn strategy_open_weight(strategy: BotStrategy) -> Int {
+  return match strategy {
+    BotStrategy.Greedy => 2,
+    BotStrategy.Cautious => 14,
+  }
+}
+
+fn bump_dir_count(counts: Map<String, Int>, dir: Direction) -> Map<String, Int> {
+  let key = direction_name(dir)
+  let prev = Option.unwrap_or(opt: Map.get(map: counts, key: key), default: 0)
+  return Map.set(map: counts, key: key, value: prev + 1)
+}
+
+fn step_pure_lcg(state: SnakeState, input: TurnInput, seed: Int) -> SnakeState {
+  if state.status != GameStatus.Running {
+    return state
+  }
+  let head = match snake_head(state.body) {
+    Some(h) => h,
+    None => return state,
+  }
+  let next_dir = resolve_direction(current: state.dir, input: input)
+  let next_head = step_point(p: head, dir: next_dir)
+  let next_ticks = state.ticks + 1
+
+  if not in_bounds(config: state.config, p: next_head) {
+    return state with {
+      dir: next_dir,
+      ticks: next_ticks,
+      status: GameStatus.GameOver(CrashReason.HitWall(next_head)),
+    }
+  }
+
+  let ate = match state.food {
+    Some(f) => f == next_head,
+    None => false,
+  }
+  let check_body = if ate { state.body } else { body_without_tail(state.body) }
+  if List.contains(list: check_body, item: next_head) {
+    return state with {
+      dir: next_dir,
+      ticks: next_ticks,
+      status: GameStatus.GameOver(CrashReason.HitSelf(next_head)),
+    }
+  }
+
+  if ate {
+    let grown = List.concat(a: [next_head], b: state.body)
+    let next_score = state.score + state.config.points_per_food
+    let free = free_cells(config: state.config, occupied: grown)
+    let n = List.len(free)
+    if n <= 0 {
+      return state with {
+        body: grown,
+        dir: next_dir,
+        food: None,
+        score: next_score,
+        ticks: next_ticks,
+        status: GameStatus.Won,
+      }
+    }
+    let idx = Int.abs(seed) % n
+    let next_food = List.get(list: free, index: idx)
+    return state with {
+      body: grown,
+      dir: next_dir,
+      food: next_food,
+      score: next_score,
+      ticks: next_ticks,
+    }
+  }
+
+  return state with {
+    body: List.concat(a: [next_head], b: body_without_tail(state.body)),
+    dir: next_dir,
+    ticks: next_ticks,
+  }
+}
+
+fn replay_loop(
+  state: SnakeState,
+  strategy: BotStrategy,
+  remaining: Int,
+  seed: Int,
+  record_frames: Bool,
+  frames: List<String>,
+  dir_counts: Map<String, Int>,
+  foods_eaten: Int,
+) -> ReplayReport {
+  if remaining <= 0 or state.status != GameStatus.Running {
+    return ReplayReport {
+      strategy: strategy,
+      final_state: state,
+      frames: frames,
+      dir_counts: dir_counts,
+      foods_eaten: foods_eaten,
+    }
+  }
+  let weight = strategy_open_weight(strategy)
+  let input = choose_autopilot_move(state: state, open_weight: weight)
+  let next_seed = next_lcg(seed)
+  let next_state = step_pure_lcg(state: state, input: input, seed: next_seed)
+  let next_counts = bump_dir_count(counts: dir_counts, dir: next_state.dir)
+  let next_eaten = if next_state.score > state.score { foods_eaten + 1 } else { foods_eaten }
+  let next_frames = if record_frames {
+    List.push(list: frames, item: render_board_ascii(next_state))
+  } else {
+    frames
+  }
+  return replay_loop(
+    state: next_state,
+    strategy: strategy,
+    remaining: remaining - 1,
+    seed: next_seed,
+    record_frames: record_frames,
+    frames: next_frames,
+    dir_counts: next_counts,
+    foods_eaten: next_eaten,
+  )
+}
+
+@intent "Run a pure deterministic Snake bot replay capturing ASCII frames and a Map<String, Int> heading histogram"
+pub fn run_deterministic_replay(
+  config: BoardConfig,
+  initial_food: Point,
+  strategy: BotStrategy,
+  seed: Int,
+  max_ticks: Int where max_ticks >= 0,
+  record_frames: Bool,
+) -> ReplayReport {
+  let s0 = new_game(config: config, initial_food: initial_food)
+  let init_frames = if record_frames { [render_board_ascii(s0)] } else { [] }
+  return replay_loop(
+    state: s0,
+    strategy: strategy,
+    remaining: max_ticks,
+    seed: seed,
+    record_frames: record_frames,
+    frames: init_frames,
+    dir_counts: Map.empty(),
+    foods_eaten: 0,
+  )
+}
+
+@intent "Benchmark Greedy vs Cautious Snake bots concurrently in `parallel` on the exact same board and food seed"
+pub fn compare_bot_strategies(
+  config: BoardConfig,
+  initial_food: Point,
+  seed: Int,
+  max_ticks: Int where max_ticks >= 0,
+) -> ArenaComparison {
+  let results = parallel {
+    greedy: run_deterministic_replay(
+      config: config,
+      initial_food: initial_food,
+      strategy: BotStrategy.Greedy,
+      seed: seed,
+      max_ticks: max_ticks,
+      record_frames: false,
+    ),
+    cautious: run_deterministic_replay(
+      config: config,
+      initial_food: initial_food,
+      strategy: BotStrategy.Cautious,
+      seed: seed,
+      max_ticks: max_ticks,
+      record_frames: false,
+    ),
+  }
+  let winner = if results.greedy.final_state.score > results.cautious.final_state.score {
+    "greedy"
+  } else if results.cautious.final_state.score > results.greedy.final_state.score {
+    "cautious"
+  } else {
+    "tie"
+  }
+  return ArenaComparison {
+    greedy: results.greedy,
+    cautious: results.cautious,
+    winner_label: winner,
+  }
+}
+tests {
+  case "deterministic replay captures ASCII frames, directional histogram, and maintains invariants" {
+    let cfg = BoardConfig { width: 10, height: 8, points_per_food: 10 }
+    let rep = run_deterministic_replay(
+      config: cfg,
+      initial_food: Point { x: 8, y: 4 },
+      strategy: BotStrategy.Cautious,
+      seed: 42,
+      max_ticks: 25,
+      record_frames: true,
+    )
+    expect rep.foods_eaten >= 2
+    expect rep.final_state.score == rep.foods_eaten * 10
+    expect List.len(rep.frames) == rep.final_state.ticks + 1
+    expect Map.len(rep.dir_counts) >= 1
+    expect state_invariants_hold(rep.final_state)
+  }
+
+  case "parallel bot arena runs both strategies cleanly on identical seed" {
+    let cfg = BoardConfig { width: 10, height: 8, points_per_food: 10 }
+    let cmp = compare_bot_strategies(
+      config: cfg,
+      initial_food: Point { x: 8, y: 4 },
+      seed: 2026,
+      max_ticks: 40,
+    )
+    expect state_invariants_hold(cmp.greedy.final_state)
+    expect state_invariants_hold(cmp.cautious.final_state)
+    expect cmp.greedy.foods_eaten >= 2
+    expect cmp.cautious.foods_eaten >= 2
+    expect cmp.winner_label == "greedy" or cmp.winner_label == "cautious" or cmp.winner_label == "tie"
+  }
+}

@@ -1,0 +1,656 @@
+module rt.tracer
+
+import rt.math.{
+  Color,
+  Ray,
+  Vec3,
+  abs_f,
+  clamp_f,
+  color_add,
+  color_lerp,
+  color_mul,
+  color_scale,
+  color_to_ascii,
+  color_to_ppm_triplet,
+  color_to_rgba_u32,
+  floor_int,
+  int_to_float,
+  max_f,
+  min_f,
+  pow_int,
+  rgb,
+  schlick_reflectance,
+  vec3_add,
+  vec3_dot,
+  vec3_len,
+  vec3_neg,
+  vec3_normalize,
+  vec3_reflect,
+  vec3_refract,
+  vec3_scale,
+  vec3_sub,
+}
+import rt.scene.{
+  Camera,
+  HitRecord,
+  Material,
+  PointLight,
+  Scene,
+  Shape,
+  ShapeId,
+  camera_ray,
+  default_camera,
+  default_scene,
+  intersect_scene,
+  orbit_camera,
+}
+
+// Tessera v1.0 Ray Tracer — Whitted Recursive Shading, Shadows, 4-Band Parallel Renderer, and Effectful FrameBuffer
+
+pub type PixelSample = record {
+  color: Color,
+  hit: Bool,
+}
+
+pub type RenderStats = record {
+  width: Int,
+  height: Int,
+  total_pixels: Int,
+  hit_pixels: Int,
+  sky_pixels: Int,
+} where width > 0 and height > 0 and total_pixels == width * height and hit_pixels >= 0 and sky_pixels >= 0
+
+pub type RenderError = enum {
+  InvalidDimensions(width: Int, height: Int),
+  InvalidDepth(depth: Int),
+  SinkFailed(reason: String),
+}
+
+pub effect FrameBuffer {
+  begin_frame(width: Int, height: Int) -> Result<Unit, String>
+  write_row(y: Int, row_ppm: String) -> Result<Unit, String>
+  finish_frame(total_pixels: Int) -> Result<Unit, String>
+}
+
+@intent "Evaluate procedural 3D checkerboard parity color for a surface point"
+pub fn checker_color(even: Color, odd: Color, scale: Float, point: Vec3) -> Color {
+  let xi = floor_int(point.x * scale)
+  let zi = floor_int(point.z * scale)
+  let parity = Int.abs(xi + zi) % 2
+  if parity == 0 {
+    return even
+  }
+  return odd
+}
+
+@intent "Sample sky dome gradient color from ray direction"
+pub fn sky_color(scene: Scene, ray: Ray) -> Color {
+  let unit_dir = vec3_normalize(ray.dir)
+  let t = clamp_f(v: unit_dir.y * 2.2 + 0.08, lo: 0.0, hi: 1.0)
+  return color_lerp(a: scene.sky_bottom, b: scene.sky_top, t: t)
+}
+
+@intent "Test whether a surface point is occluded from a PointLight by casting a shadow ray"
+pub fn is_in_shadow(scene: Scene, point: Vec3, normal: Vec3, light_pos: Vec3) -> Bool {
+  let offset_origin = vec3_add(a: point, b: vec3_scale(v: normal, s: 0.001))
+  let to_light = vec3_sub(a: light_pos, b: offset_origin)
+  let dist = vec3_len(to_light)
+  if dist <= 0.000001 {
+    return false
+  }
+  let shadow_ray = Ray {
+    origin: offset_origin,
+    dir: vec3_scale(v: to_light, s: 1.0 / dist),
+  }
+  return match intersect_scene(scene: scene, ray: shadow_ray, t_min: 0.0005, t_max: dist - 0.001) {
+    Some(_) => true,
+    None => false,
+  }
+}
+
+@intent "Compute direct Blinn-Phong + Lambertian illumination from all visible PointLights"
+pub fn shade_direct(
+  scene: Scene,
+  hit: HitRecord,
+  albedo: Color,
+  shininess: Int where shininess >= 0,
+  spec_strength: Float,
+  view_dir: Vec3,
+) -> Color {
+  let base = color_mul(a: albedo, b: scene.ambient)
+  return List.fold(
+    items: scene.lights,
+    init: base,
+    f: fn(acc: Color, light: PointLight) => {
+      if is_in_shadow(scene: scene, point: hit.point, normal: hit.normal, light_pos: light.position) {
+        acc
+      } else {
+        let to_light = vec3_sub(a: light.position, b: hit.point)
+        let dist = vec3_len(to_light)
+        let l_dir = vec3_normalize(to_light)
+        let atten_denom = 1.0 + 0.025 * dist * dist
+        let atten = if atten_denom > 0.0 { light.intensity / atten_denom } else { 0.0 }
+        let ndotl = max_f(a: 0.0, b: vec3_dot(a: hit.normal, b: l_dir))
+        let diff_c = color_scale(
+          c: color_mul(a: albedo, b: light.color),
+          s: ndotl * atten,
+        )
+        let half_v = vec3_normalize(vec3_add(a: l_dir, b: view_dir))
+        let ndoth = max_f(a: 0.0, b: vec3_dot(a: hit.normal, b: half_v))
+        let spec_term = if ndotl > 0.0 and shininess > 0 {
+          pow_int(base: ndoth, exp: shininess) * spec_strength * atten
+        } else {
+          0.0
+        }
+        let spec_c = color_scale(c: light.color, s: spec_term)
+        color_add(a: acc, b: color_add(a: diff_c, b: spec_c))
+      }
+    },
+  )
+}
+
+@intent "Recursively trace a Ray through the Scene with reflection, Fresnel glass refraction, shadows, and sky fallback"
+pub fn trace_ray(scene: Scene, ray: Ray, depth: Int where depth >= 0) -> PixelSample {
+  let hit_opt = intersect_scene(scene: scene, ray: ray, t_min: 0.001, t_max: 200.0)
+  return match hit_opt {
+    None => PixelSample { color: sky_color(scene: scene, ray: ray), hit: false },
+    Some(hit) => {
+      let view_dir = vec3_normalize(vec3_neg(ray.dir))
+      let shaded = match hit.material {
+        Material.Emissive(em_color) => em_color,
+        Material.Lambertian(albedo, shininess) => shade_direct(
+          scene: scene,
+          hit: hit,
+          albedo: albedo,
+          shininess: if shininess >= 0 { shininess } else { 0 },
+          spec_strength: 0.25,
+          view_dir: view_dir,
+        ),
+        Material.Checker(even, odd, scale, reflectivity) => {
+          let tile_albedo = checker_color(even: even, odd: odd, scale: scale, point: hit.point)
+          let local = shade_direct(
+            scene: scene,
+            hit: hit,
+            albedo: tile_albedo,
+            shininess: 24,
+            spec_strength: 0.18,
+            view_dir: view_dir,
+          )
+          let k = clamp_f(v: reflectivity, lo: 0.0, hi: 1.0)
+          let surface = if depth > 0 and k > 0.01 {
+            let refl_dir = vec3_normalize(vec3_reflect(v: ray.dir, n: hit.normal))
+            let refl_ray = Ray {
+              origin: vec3_add(a: hit.point, b: vec3_scale(v: hit.normal, s: 0.001)),
+              dir: refl_dir,
+            }
+            let refl_sample = trace_ray(scene: scene, ray: refl_ray, depth: depth - 1)
+            color_lerp(a: local, b: refl_sample.color, t: k)
+          } else {
+            local
+          }
+          let fog = clamp_f(v: (hit.t - 12.0) / 110.0, lo: 0.0, hi: 1.0)
+          color_lerp(a: surface, b: scene.sky_bottom, t: fog * fog)
+        },
+        Material.Metal(albedo, reflectivity) => {
+          let local = shade_direct(
+            scene: scene,
+            hit: hit,
+            albedo: albedo,
+            shininess: 64,
+            spec_strength: 0.65,
+            view_dir: view_dir,
+          )
+          let k = clamp_f(v: reflectivity, lo: 0.0, hi: 1.0)
+          if depth > 0 and k > 0.01 {
+            let refl_dir = vec3_normalize(vec3_reflect(v: ray.dir, n: hit.normal))
+            let refl_ray = Ray {
+              origin: vec3_add(a: hit.point, b: vec3_scale(v: hit.normal, s: 0.001)),
+              dir: refl_dir,
+            }
+            let refl_sample = trace_ray(scene: scene, ray: refl_ray, depth: depth - 1)
+            let tinted_refl = color_mul(a: albedo, b: refl_sample.color)
+            color_lerp(a: local, b: tinted_refl, t: k)
+          } else {
+            local
+          }
+        },
+        Material.Glass(ior, tint) => {
+          if depth <= 0 {
+            color_mul(a: tint, b: scene.ambient)
+          } else {
+            let ratio = if hit.front_face {
+              if ior > 0.001 { 1.0 / ior } else { 1.0 / 1.5 }
+            } else if ior > 0.001 {
+              ior
+            } else {
+              1.5
+            }
+            let unit_dir = vec3_normalize(ray.dir)
+            let cos_theta = min_f(a: vec3_dot(a: vec3_neg(unit_dir), b: hit.normal), b: 1.0)
+            let fresnel = clamp_f(
+              v: schlick_reflectance(cosine: cos_theta, ref_idx: ratio),
+              lo: 0.04,
+              hi: 0.96,
+            )
+            let refl_dir = vec3_normalize(vec3_reflect(v: unit_dir, n: hit.normal))
+            let refl_ray = Ray {
+              origin: vec3_add(a: hit.point, b: vec3_scale(v: hit.normal, s: 0.0015)),
+              dir: refl_dir,
+            }
+            let refl_color = trace_ray(scene: scene, ray: refl_ray, depth: depth - 1).color
+            let refr_opt = vec3_refract(uv: unit_dir, n: hit.normal, etai_over_etat: ratio)
+            let combined = match refr_opt {
+              None => refl_color,
+              Some(refr_dir) => {
+                let refr_ray = Ray {
+                  origin: vec3_sub(a: hit.point, b: vec3_scale(v: hit.normal, s: 0.0015)),
+                  dir: vec3_normalize(refr_dir),
+                }
+                let refr_color = trace_ray(scene: scene, ray: refr_ray, depth: depth - 1).color
+                color_lerp(a: refr_color, b: refl_color, t: fresnel)
+              },
+            }
+            color_mul(a: tint, b: combined)
+          }
+        },
+      }
+      PixelSample { color: shaded, hit: true }
+    },
+  }
+}
+tests {
+  case "shadow ray blocks direct light when an occluder sits between surface and light" {
+    let scene = default_scene()
+    let lit_point = Vec3 { x: 0.0, y: -0.5, z: 1.5 }
+    let occluded_point = Vec3 { x: 0.85, y: -0.5, z: -2.4 }
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let key_pos = Vec3 { x: -3.6, y: 5.8, z: 3.4 }
+    expect not is_in_shadow(scene: scene, point: lit_point, normal: up, light_pos: key_pos)
+    expect is_in_shadow(scene: scene, point: occluded_point, normal: up, light_pos: key_pos)
+  }
+
+  case "center primary ray hits coral sphere, upward ray hits sky, and chrome sphere reflects non-black light" {
+    let scene = default_scene()
+    let cam = default_camera(1.6)
+    let center_sample = trace_ray(scene: scene, ray: camera_ray(cam: cam, u: 0.5, v: 0.5), depth: 4)
+    expect center_sample.hit
+    expect center_sample.color.r > center_sample.color.b
+
+    let sky_sample = trace_ray(scene: scene, ray: camera_ray(cam: cam, u: 0.5, v: 0.95), depth: 4)
+    expect not sky_sample.hit
+    expect sky_sample.color.b > 0.3
+
+    let chrome_sample = trace_ray(scene: scene, ray: camera_ray(cam: cam, u: 0.25, v: 0.48), depth: 4)
+    expect chrome_sample.hit
+    expect chrome_sample.color.r + chrome_sample.color.g + chrome_sample.color.b > 0.1
+  }
+
+  case "glass sphere transmits refracted light cleanly with recursive depth" {
+    let scene = default_scene()
+    let cam = default_camera(1.6)
+    let glass_sample = trace_ray(scene: scene, ray: camera_ray(cam: cam, u: 0.72, v: 0.44), depth: 5)
+    expect glass_sample.hit
+    expect glass_sample.color.r >= 0.0 and glass_sample.color.g >= 0.0 and glass_sample.color.b >= 0.0
+  }
+}
+
+@intent "Trace a single pixel at integer image coordinates (x, y) where y=0 is the top row"
+pub fn render_pixel(
+  scene: Scene,
+  camera: Camera,
+  width: Int where width > 0,
+  height: Int where height > 0,
+  x: Int,
+  y: Int,
+  max_depth: Int where max_depth >= 0,
+) -> PixelSample {
+  let wf = int_to_float(width)
+  let hf = int_to_float(height)
+  if wf <= 0.0 or hf <= 0.0 {
+    return PixelSample { color: rgb(r: 0.0, g: 0.0, b: 0.0), hit: false }
+  }
+  let u = (int_to_float(x) + 0.5) / wf
+  let v = (int_to_float(height - 1 - y) + 0.5) / hf
+  let ray = camera_ray(cam: camera, u: u, v: v)
+  return trace_ray(scene: scene, ray: ray, depth: max_depth)
+}
+
+@intent "Render a single scanline row y into a List<PixelSample>"
+pub fn render_row(
+  scene: Scene,
+  camera: Camera,
+  width: Int where width > 0,
+  height: Int where height > 0,
+  y: Int,
+  max_depth: Int where max_depth >= 0,
+) -> List<PixelSample> {
+  return List.map(
+    items: List.range(start: 0, end: width),
+    f: fn(x: Int) => render_pixel(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      x: x,
+      y: y,
+      max_depth: max_depth,
+    ),
+  )
+}
+
+@intent "Render a contiguous horizontal band of rows [y_start, y_end)"
+pub fn render_band(
+  scene: Scene,
+  camera: Camera,
+  width: Int where width > 0,
+  height: Int where height > 0,
+  y_start: Int,
+  y_end: Int,
+  max_depth: Int where max_depth >= 0,
+) -> List<List<PixelSample>> {
+  return List.map(
+    items: List.range(start: y_start, end: y_end),
+    f: fn(y: Int) => render_row(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      y: y,
+      max_depth: max_depth,
+    ),
+  )
+}
+
+@intent "Render an entire frame concurrently across 4 horizontal bands using structured `parallel`"
+pub fn render_frame_parallel(
+  scene: Scene,
+  camera: Camera,
+  width: Int where width > 0,
+  height: Int where height > 0,
+  max_depth: Int where max_depth >= 0,
+) -> List<List<PixelSample>> {
+  let q1 = height / 4
+  let q2 = height / 2
+  let q3 = (height * 3) / 4
+  let bands = parallel {
+    b0: render_band(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      y_start: 0,
+      y_end: q1,
+      max_depth: max_depth,
+    ),
+    b1: render_band(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      y_start: q1,
+      y_end: q2,
+      max_depth: max_depth,
+    ),
+    b2: render_band(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      y_start: q2,
+      y_end: q3,
+      max_depth: max_depth,
+    ),
+    b3: render_band(
+      scene: scene,
+      camera: camera,
+      width: width,
+      height: height,
+      y_start: q3,
+      y_end: height,
+      max_depth: max_depth,
+    ),
+  }
+  let top = List.concat(a: bands.b0, b: bands.b1)
+  let bottom = List.concat(a: bands.b2, b: bands.b3)
+  return List.concat(a: top, b: bottom)
+}
+
+@intent "Format a rendered row of PixelSamples as a space-separated PPM P3 RGB scanline"
+pub fn format_row_ppm(row: List<PixelSample>) -> String {
+  let triplets = List.map(items: row, f: fn(p: PixelSample) => color_to_ppm_triplet(p.color))
+  return List.join(items: triplets, sep: " ")
+}
+
+@intent "Format a rendered row of PixelSamples as an ASCII luminance line"
+pub fn format_row_ascii(row: List<PixelSample>) -> String {
+  let chars = List.map(items: row, f: fn(p: PixelSample) => color_to_ascii(p.color))
+  return List.join(items: chars, sep: "")
+}
+
+@intent "Render the showcase scene from an interactive orbital camera directly into packed RGBA u32 pixels (for zero-copy Canvas ImageData)"
+pub fn render_orbit_rgba(
+  yaw_deg: Float,
+  pitch_deg: Float,
+  distance: Float,
+  width: Int where width > 0,
+  height: Int where height > 0,
+  max_depth: Int where max_depth >= 0,
+) -> List<Int> {
+  let wf = int_to_float(width)
+  let hf = int_to_float(height)
+  if wf <= 0.0 or hf <= 0.0 {
+    return []
+  }
+  let cam = orbit_camera(
+    yaw_deg: yaw_deg,
+    pitch_deg: pitch_deg,
+    distance: distance,
+    aspect_ratio: wf / hf,
+  )
+  let scene = default_scene()
+  let rows = render_frame_parallel(
+    scene: scene,
+    camera: cam,
+    width: width,
+    height: height,
+    max_depth: max_depth,
+  )
+  return List.fold(
+    items: rows,
+    init: [],
+    f: fn(acc: List<Int>, row: List<PixelSample>) => List.concat(
+      a: acc,
+      b: List.map(items: row, f: fn(p: PixelSample) => color_to_rgba_u32(p.color)),
+    ),
+  )
+}
+tests {
+  case "render_orbit_rgba outputs exact width * height packed RGBA pixels with alpha=255" {
+    let pixels = render_orbit_rgba(
+      yaw_deg: 0.0,
+      pitch_deg: 14.0,
+      distance: 5.0,
+      width: 12,
+      height: 8,
+      max_depth: 2,
+    )
+    expect List.len(pixels) == 96
+    expect List.all(items: pixels, pred: fn(px: Int) => px >= 255 * 16777216)
+  }
+}
+
+@intent "Render the showcase scene to an ASCII art string for quick terminal inspection"
+pub fn render_ascii_preview(
+  width: Int where width > 0,
+  height: Int where height > 0,
+  max_depth: Int where max_depth >= 0,
+) -> String {
+  let wf = int_to_float(width)
+  let hf = int_to_float(height)
+  if wf <= 0.0 or hf <= 0.0 {
+    return ""
+  }
+  // Multiply aspect ratio by 0.5 because terminal glyphs are roughly 2x taller than wide
+  let aspect = (wf / hf) * 0.5
+  let cam = default_camera(aspect)
+  let scene = default_scene()
+  let rows = render_frame_parallel(
+    scene: scene,
+    camera: cam,
+    width: width,
+    height: height,
+    max_depth: max_depth,
+  )
+  let lines = List.map(items: rows, f: fn(r: List<PixelSample>) => format_row_ascii(r))
+  return List.join(items: lines, sep: "\n")
+}
+tests {
+  case "render_ascii_preview produces exact row count with both sky and geometry shades" {
+    let art = render_ascii_preview(width: 24, height: 12, max_depth: 3)
+    let lines = String.split(text: art, sep: "\n")
+    expect List.len(lines) == 12
+    expect match List.get(list: lines, index: 0) {
+      Some(first_line) => String.len(first_line) == 24,
+      None => false,
+    }
+  }
+}
+
+@intent "Render the scene in 4 parallel bands and stream PPM scanlines to FrameBuffer; never touch FrameBuffer on invalid inputs"
+pub fn render_to_framebuffer(
+  scene: Scene,
+  camera: Camera,
+  width: Int,
+  height: Int,
+  max_depth: Int,
+) -> Result<RenderStats, RenderError>
+  uses [FrameBuffer.begin_frame, FrameBuffer.write_row, FrameBuffer.finish_frame]
+  ensures(res) {
+    match res {
+      Ok(stats) => stats.total_pixels == width * height
+                   and stats.hit_pixels + stats.sky_pixels == stats.total_pixels
+                   and called(FrameBuffer.begin_frame)
+                   and called(FrameBuffer.finish_frame),
+      Err(err) => match err {
+        RenderError.InvalidDimensions(_, _) => not called(FrameBuffer.begin_frame)
+                                               and not called(FrameBuffer.finish_frame),
+        RenderError.InvalidDepth(_) => not called(FrameBuffer.begin_frame)
+                                       and not called(FrameBuffer.finish_frame),
+        RenderError.SinkFailed(_) => true,
+      },
+    }
+  }
+{
+  if width <= 0 or height <= 0 {
+    return Err(RenderError.InvalidDimensions(width: width, height: height))
+  }
+  if max_depth < 0 {
+    return Err(RenderError.InvalidDepth(max_depth))
+  }
+
+  let rows = render_frame_parallel(
+    scene: scene,
+    camera: camera,
+    width: width,
+    height: height,
+    max_depth: max_depth,
+  )
+
+  match FrameBuffer.begin_frame(width: width, height: height) {
+    Ok(_) => (),
+    Err(reason) => return Err(RenderError.SinkFailed(reason)),
+  }
+
+  for y in List.range(start: 0, end: height) {
+    let row_ppm = match List.get(list: rows, index: y) {
+      Some(r) => format_row_ppm(r),
+      None => "",
+    }
+    match FrameBuffer.write_row(y: y, row_ppm: row_ppm) {
+      Ok(_) => (),
+      Err(reason) => return Err(RenderError.SinkFailed(reason)),
+    }
+  }
+
+  let total = width * height
+  let hit_pixels = List.fold(
+    items: rows,
+    init: 0,
+    f: fn(acc: Int, r: List<PixelSample>) => acc + List.fold(
+      items: r,
+      init: 0,
+      f: fn(row_acc: Int, p: PixelSample) => if p.hit { row_acc + 1 } else { row_acc },
+    ),
+  )
+  let sky_pixels = total - hit_pixels
+
+  match FrameBuffer.finish_frame(total) {
+    Ok(_) => (),
+    Err(reason) => return Err(RenderError.SinkFailed(reason)),
+  }
+
+  return Ok(RenderStats {
+    width: width,
+    height: height,
+    total_pixels: total,
+    hit_pixels: hit_pixels,
+    sky_pixels: sky_pixels,
+  })
+}
+tests {
+  case "valid 16x10 render streams every scanline and reports consistent hit/sky stats" {
+    mock FrameBuffer.begin_frame => Ok(())
+    mock FrameBuffer.write_row => Ok(())
+    mock FrameBuffer.finish_frame => Ok(())
+
+    let scene = default_scene()
+    let cam = default_camera(1.6)
+    let res = render_to_framebuffer(
+      scene: scene,
+      camera: cam,
+      width: 16,
+      height: 10,
+      max_depth: 3,
+    )
+    expect match res {
+      Ok(s) => s.width == 16
+               and s.height == 10
+               and s.total_pixels == 160
+               and s.hit_pixels > 40
+               and s.sky_pixels > 20
+               and s.hit_pixels + s.sky_pixels == 160,
+      Err(_) => false,
+    }
+    expect_called(FrameBuffer.begin_frame, times: 1)
+    expect_called(FrameBuffer.write_row, times: 10)
+    expect_called(FrameBuffer.finish_frame, times: 1)
+  }
+
+  case "invalid dimensions or negative bounce depth abort before touching FrameBuffer" {
+    let scene = default_scene()
+    let cam = default_camera(1.6)
+    let bad_dim = render_to_framebuffer(scene: scene, camera: cam, width: 0, height: 10, max_depth: 2)
+    expect bad_dim == Err(RenderError.InvalidDimensions(width: 0, height: 10))
+    expect_not_called(FrameBuffer.begin_frame)
+    expect_not_called(FrameBuffer.write_row)
+    expect_not_called(FrameBuffer.finish_frame)
+
+    let bad_depth = render_to_framebuffer(scene: scene, camera: cam, width: 8, height: 8, max_depth: -1)
+    expect bad_depth == Err(RenderError.InvalidDepth(-1))
+    expect_not_called(FrameBuffer.begin_frame)
+  }
+
+  case "mid-frame sink write error stops streaming and never calls finish_frame" {
+    mock FrameBuffer.begin_frame => Ok(())
+    mock FrameBuffer.write_row(y, _row) => if y == 2 { Err("disk_full") } else { Ok(()) }
+    mock FrameBuffer.finish_frame => Ok(())
+
+    let scene = default_scene()
+    let cam = default_camera(1.6)
+    let res = render_to_framebuffer(scene: scene, camera: cam, width: 8, height: 6, max_depth: 2)
+    expect res == Err(RenderError.SinkFailed("disk_full"))
+    expect_called(FrameBuffer.begin_frame, times: 1)
+    expect_called(FrameBuffer.write_row, times: 3)
+    expect_not_called(FrameBuffer.finish_frame)
+  }
+}

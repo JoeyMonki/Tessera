@@ -1,0 +1,519 @@
+module rt.scene
+
+import rt.math.{
+  Color,
+  Ray,
+  Vec3,
+  abs_f,
+  clamp_f,
+  cos_approx,
+  deg_to_rad,
+  int_to_float,
+  ray_at,
+  rgb,
+  sin_approx,
+  sqrt_approx,
+  vec3,
+  vec3_add,
+  vec3_cross,
+  vec3_dot,
+  vec3_len_sq,
+  vec3_neg,
+  vec3_normalize,
+  vec3_scale,
+  vec3_sub,
+}
+
+// Tessera v1.0 Ray Tracer — Scene Geometry, Materials, Camera, and Analytical Intersection Layer
+
+pub type ShapeId = newtype String where len(self) > 0
+
+pub type Material = enum {
+  Lambertian(albedo: Color, shininess: Int),
+  Metal(albedo: Color, reflectivity: Float),
+  Glass(ior: Float, tint: Color),
+  Checker(even: Color, odd: Color, scale: Float, reflectivity: Float),
+  Emissive(color: Color),
+}
+
+pub type Shape = enum {
+  Sphere(id: ShapeId, center: Vec3, radius: Float, material: Material),
+  Plane(id: ShapeId, point: Vec3, normal: Vec3, material: Material),
+}
+
+pub type PointLight = record {
+  position: Vec3,
+  color: Color,
+  intensity: Float,
+} where intensity >= 0.0
+
+pub type HitRecord = record {
+  t: Float,
+  point: Vec3,
+  normal: Vec3,
+  front_face: Bool,
+  material: Material,
+  shape_id: ShapeId,
+} where t > 0.0
+
+pub type Camera = record {
+  origin: Vec3,
+  lower_left: Vec3,
+  horizontal: Vec3,
+  vertical: Vec3,
+}
+
+pub type Scene = record {
+  objects: List<Shape>,
+  lights: List<PointLight>,
+  ambient: Color,
+  sky_bottom: Color,
+  sky_top: Color,
+}
+
+@intent "Build a pinhole Camera from eye position, look-at target, up vector, viewport height, and aspect ratio"
+pub fn make_camera(
+  eye: Vec3,
+  target: Vec3,
+  vup: Vec3,
+  viewport_height: Float where viewport_height > 0.0,
+  aspect_ratio: Float where aspect_ratio > 0.0,
+) -> Camera {
+  let w = vec3_normalize(vec3_sub(a: eye, b: target))
+  let u = vec3_normalize(vec3_cross(a: vup, b: w))
+  let v = vec3_cross(a: w, b: u)
+  let viewport_width = aspect_ratio * viewport_height
+  let horizontal = vec3_scale(v: u, s: viewport_width)
+  let vertical = vec3_scale(v: v, s: viewport_height)
+  let half_h = vec3_scale(v: horizontal, s: 0.5)
+  let half_v = vec3_scale(v: vertical, s: 0.5)
+  let lower_left = vec3_sub(
+    a: vec3_sub(a: vec3_sub(a: eye, b: half_h), b: half_v),
+    b: w,
+  )
+  return Camera {
+    origin: eye,
+    lower_left: lower_left,
+    horizontal: horizontal,
+    vertical: vertical,
+  }
+}
+
+@intent "Generate a unit-direction primary Ray through normalized image-plane coordinates (u, v) in [0, 1]"
+pub fn camera_ray(cam: Camera, u: Float, v: Float) -> Ray {
+  let target = vec3_add(
+    a: cam.lower_left,
+    b: vec3_add(
+      a: vec3_scale(v: cam.horizontal, s: u),
+      b: vec3_scale(v: cam.vertical, s: v),
+    ),
+  )
+  let dir = vec3_normalize(vec3_sub(a: target, b: cam.origin))
+  return Ray { origin: cam.origin, dir: dir }
+}
+
+fn orient_hit(
+  ray: Ray,
+  t: Float,
+  point: Vec3,
+  outward_normal: Vec3,
+  material: Material,
+  shape_id: ShapeId,
+) -> HitRecord {
+  let front_face = vec3_dot(a: ray.dir, b: outward_normal) < 0.0
+  let normal = if front_face { outward_normal } else { vec3_neg(outward_normal) }
+  return HitRecord {
+    t: t,
+    point: point,
+    normal: normal,
+    front_face: front_face,
+    material: material,
+    shape_id: shape_id,
+  }
+}
+
+@intent "Intersect a Ray with a Sphere in the open interval (t_min, t_max) using the quadratic solver"
+pub fn hit_sphere(
+  ray: Ray,
+  id: ShapeId,
+  center: Vec3,
+  radius: Float,
+  material: Material,
+  t_min: Float,
+  t_max: Float,
+) -> Option<HitRecord> {
+  if radius <= 0.0000000001 {
+    return None
+  }
+  let a = vec3_len_sq(ray.dir)
+  if a <= 0.0000000001 {
+    return None
+  }
+  let oc = vec3_sub(a: ray.origin, b: center)
+  let half_b = vec3_dot(a: oc, b: ray.dir)
+  let c = vec3_len_sq(oc) - radius * radius
+  let discriminant = half_b * half_b - a * c
+  if discriminant < 0.0 {
+    return None
+  }
+  let sqrtd = sqrt_approx(discriminant)
+  let root1 = (-half_b - sqrtd) / a
+  let root2 = (-half_b + sqrtd) / a
+  let chosen = if root1 > t_min and root1 < t_max {
+    Some(root1)
+  } else if root2 > t_min and root2 < t_max {
+    Some(root2)
+  } else {
+    None
+  }
+  return match chosen {
+    None => None,
+    Some(t) => {
+      let pt = ray_at(ray: ray, t: t)
+      let outward = vec3_scale(v: vec3_sub(a: pt, b: center), s: 1.0 / radius)
+      Some(orient_hit(
+        ray: ray,
+        t: t,
+        point: pt,
+        outward_normal: outward,
+        material: material,
+        shape_id: id,
+      ))
+    },
+  }
+}
+tests {
+  case "ray hits front face of centered sphere and misses off-axis sphere" {
+    let mat = Material.Lambertian(albedo: rgb(r: 1.0, g: 0.0, b: 0.0), shininess: 16)
+    let ray_hit = Ray {
+      origin: vec3(x: 0.0, y: 0.0, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    let res = hit_sphere(
+      ray: ray_hit,
+      id: ShapeId("unit_sphere"),
+      center: vec3(x: 0.0, y: 0.0, z: -5.0),
+      radius: 1.0,
+      material: mat,
+      t_min: 0.001,
+      t_max: 100.0,
+    )
+    expect match res {
+      Some(h) => abs_f(h.t - 4.0) < 0.00001 and h.front_face and abs_f(h.normal.z - 1.0) < 0.00001,
+      None => false,
+    }
+
+    let ray_miss = Ray {
+      origin: vec3(x: 0.0, y: 3.0, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    let miss = hit_sphere(
+      ray: ray_miss,
+      id: ShapeId("unit_sphere"),
+      center: vec3(x: 0.0, y: 0.0, z: -5.0),
+      radius: 1.0,
+      material: mat,
+      t_min: 0.001,
+      t_max: 100.0,
+    )
+    expect Option.is_none(miss)
+  }
+
+  case "ray originating inside sphere hits back face with inward normal" {
+    let mat = Material.Glass(ior: 1.5, tint: rgb(r: 1.0, g: 1.0, b: 1.0))
+    let inside_ray = Ray {
+      origin: vec3(x: 0.0, y: 0.0, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    let res = hit_sphere(
+      ray: inside_ray,
+      id: ShapeId("glass_shell"),
+      center: vec3(x: 0.0, y: 0.0, z: 0.0),
+      radius: 2.0,
+      material: mat,
+      t_min: 0.001,
+      t_max: 100.0,
+    )
+    expect match res {
+      Some(h) => abs_f(h.t - 2.0) < 0.00001 and (not h.front_face) and abs_f(h.normal.z - 1.0) < 0.00001,
+      None => false,
+    }
+  }
+
+  property "on-axis ray always intersects sphere at exact distance d - r" (r_int: Int where r_int >= 1 and r_int <= 20, gap: Int where gap >= 1 and gap <= 50) {
+    let r = int_to_float(r_int)
+    let dist = r + int_to_float(gap)
+    let mat = Material.Lambertian(albedo: rgb(r: 0.5, g: 0.5, b: 0.5), shininess: 8)
+    let ray = Ray {
+      origin: vec3(x: 0.0, y: 0.0, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    let hit = hit_sphere(
+      ray: ray,
+      id: ShapeId("prop_sphere"),
+      center: vec3(x: 0.0, y: 0.0, z: -dist),
+      radius: r,
+      material: mat,
+      t_min: 0.0001,
+      t_max: 1000.0,
+    )
+    expect match hit {
+      Some(h) => abs_f(h.t - int_to_float(gap)) < 0.0001 and h.front_face,
+      None => false,
+    }
+  }
+}
+
+@intent "Intersect a Ray with an infinite Plane in the open interval (t_min, t_max)"
+pub fn hit_plane(
+  ray: Ray,
+  id: ShapeId,
+  point: Vec3,
+  normal: Vec3,
+  material: Material,
+  t_min: Float,
+  t_max: Float,
+) -> Option<HitRecord> {
+  let unit_n = vec3_normalize(normal)
+  let denom = vec3_dot(a: unit_n, b: ray.dir)
+  if denom == 0.0 {
+    return None
+  }
+  if abs_f(denom) < 0.0000001 {
+    return None
+  }
+  let t = vec3_dot(a: vec3_sub(a: point, b: ray.origin), b: unit_n) / denom
+  if t <= t_min or t >= t_max {
+    return None
+  }
+  let hit_pt = ray_at(ray: ray, t: t)
+  return Some(orient_hit(
+    ray: ray,
+    t: t,
+    point: hit_pt,
+    outward_normal: unit_n,
+    material: material,
+    shape_id: id,
+  ))
+}
+tests {
+  case "downward ray hits horizontal floor plane while parallel ray misses" {
+    let mat = Material.Checker(
+      even: rgb(r: 0.9, g: 0.9, b: 0.9),
+      odd: rgb(r: 0.1, g: 0.1, b: 0.1),
+      scale: 1.0,
+      reflectivity: 0.2,
+    )
+    let down = Ray {
+      origin: vec3(x: 0.0, y: 1.5, z: 0.0),
+      dir: vec3(x: 0.0, y: -1.0, z: 0.0),
+    }
+    let res = hit_plane(
+      ray: down,
+      id: ShapeId("floor"),
+      point: vec3(x: 0.0, y: -0.5, z: 0.0),
+      normal: vec3(x: 0.0, y: 1.0, z: 0.0),
+      material: mat,
+      t_min: 0.001,
+      t_max: 100.0,
+    )
+    expect match res {
+      Some(h) => abs_f(h.t - 2.0) < 0.00001 and abs_f(h.point.y + 0.5) < 0.00001,
+      None => false,
+    }
+
+    let parallel_ray = Ray {
+      origin: vec3(x: 0.0, y: 1.5, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    expect Option.is_none(hit_plane(
+      ray: parallel_ray,
+      id: ShapeId("floor"),
+      point: vec3(x: 0.0, y: -0.5, z: 0.0),
+      normal: vec3(x: 0.0, y: 1.0, z: 0.0),
+      material: mat,
+      t_min: 0.001,
+      t_max: 100.0,
+    ))
+  }
+}
+
+@intent "Intersect a Ray against a single Shape variant"
+pub fn hit_shape(ray: Ray, shape: Shape, t_min: Float, t_max: Float) -> Option<HitRecord> {
+  return match shape {
+    Shape.Sphere(id, center, radius, material) => hit_sphere(
+      ray: ray,
+      id: id,
+      center: center,
+      radius: radius,
+      material: material,
+      t_min: t_min,
+      t_max: t_max,
+    ),
+    Shape.Plane(id, point, normal, material) => hit_plane(
+      ray: ray,
+      id: id,
+      point: point,
+      normal: normal,
+      material: material,
+      t_min: t_min,
+      t_max: t_max,
+    ),
+  }
+}
+
+@intent "Find the closest intersection across all objects in a Scene within (t_min, t_max)"
+pub fn intersect_scene(scene: Scene, ray: Ray, t_min: Float, t_max: Float) -> Option<HitRecord> {
+  return List.fold(
+    items: scene.objects,
+    init: None,
+    f: fn(best: Option<HitRecord>, shape: Shape) => {
+      let limit = match best {
+        Some(h) => h.t,
+        None => t_max,
+      }
+      match hit_shape(ray: ray, shape: shape, t_min: t_min, t_max: limit) {
+        Some(closer) => Some(closer),
+        None => best,
+      }
+    },
+  )
+}
+tests {
+  case "intersect_scene always selects the nearest occluding object regardless of list order" {
+    let mat = Material.Lambertian(albedo: rgb(r: 0.8, g: 0.2, b: 0.2), shininess: 16)
+    let far_s = Shape.Sphere(
+      id: ShapeId("far"),
+      center: vec3(x: 0.0, y: 0.0, z: -10.0),
+      radius: 1.0,
+      material: mat,
+    )
+    let near_s = Shape.Sphere(
+      id: ShapeId("near"),
+      center: vec3(x: 0.0, y: 0.0, z: -4.0),
+      radius: 1.0,
+      material: mat,
+    )
+    let scene = Scene {
+      objects: [far_s, near_s],
+      lights: [],
+      ambient: rgb(r: 0.1, g: 0.1, b: 0.1),
+      sky_bottom: rgb(r: 1.0, g: 1.0, b: 1.0),
+      sky_top: rgb(r: 0.5, g: 0.7, b: 1.0),
+    }
+    let ray = Ray {
+      origin: vec3(x: 0.0, y: 0.0, z: 0.0),
+      dir: vec3(x: 0.0, y: 0.0, z: -1.0),
+    }
+    let hit = intersect_scene(scene: scene, ray: ray, t_min: 0.001, t_max: 100.0)
+    expect match hit {
+      Some(h) => h.shape_id == ShapeId("near") and abs_f(h.t - 3.0) < 0.00001,
+      None => false,
+    }
+  }
+}
+
+@intent "Construct the showcase Whitted ray tracing scene (reflective floor, matte coral, mirror chrome, crystal glass, warm gold, emissive orb, dual lights)"
+pub fn default_scene() -> Scene {
+  let floor = Shape.Plane(
+    id: ShapeId("checker_floor"),
+    point: vec3(x: 0.0, y: -0.5, z: 0.0),
+    normal: vec3(x: 0.0, y: 1.0, z: 0.0),
+    material: Material.Checker(
+      even: rgb(r: 0.90, g: 0.88, b: 0.82),
+      odd: rgb(r: 0.16, g: 0.20, b: 0.26),
+      scale: 1.0,
+      reflectivity: 0.24,
+    ),
+  )
+  let coral_center = Shape.Sphere(
+    id: ShapeId("coral_sphere"),
+    center: vec3(x: 0.0, y: 0.22, z: -1.55),
+    radius: 0.72,
+    material: Material.Lambertian(albedo: rgb(r: 0.86, g: 0.24, b: 0.19), shininess: 32),
+  )
+  let chrome_left = Shape.Sphere(
+    id: ShapeId("chrome_sphere"),
+    center: vec3(x: -1.45, y: 0.16, z: -1.05),
+    radius: 0.66,
+    material: Material.Metal(albedo: rgb(r: 0.92, g: 0.95, b: 0.99), reflectivity: 0.86),
+  )
+  let glass_right = Shape.Sphere(
+    id: ShapeId("glass_sphere"),
+    center: vec3(x: 1.12, y: 0.06, z: -0.42),
+    radius: 0.56,
+    material: Material.Glass(ior: 1.5, tint: rgb(r: 0.95, g: 0.99, b: 1.0)),
+  )
+  let gold_back = Shape.Sphere(
+    id: ShapeId("gold_sphere"),
+    center: vec3(x: 1.48, y: 0.58, z: -2.65),
+    radius: 1.08,
+    material: Material.Metal(albedo: rgb(r: 0.96, g: 0.76, b: 0.32), reflectivity: 0.72),
+  )
+  let emerald_orb = Shape.Sphere(
+    id: ShapeId("emerald_orb"),
+    center: vec3(x: -0.62, y: -0.24, z: 0.25),
+    radius: 0.26,
+    material: Material.Emissive(color: rgb(r: 0.22, g: 0.96, b: 0.72)),
+  )
+  let key_light = PointLight {
+    position: vec3(x: -3.6, y: 5.8, z: 3.4),
+    color: rgb(r: 1.0, g: 0.96, b: 0.88),
+    intensity: 1.15,
+  }
+  let rim_light = PointLight {
+    position: vec3(x: 4.2, y: 3.6, z: 2.2),
+    color: rgb(r: 0.72, g: 0.86, b: 1.0),
+    intensity: 0.55,
+  }
+  return Scene {
+    objects: [floor, coral_center, chrome_left, glass_right, gold_back, emerald_orb],
+    lights: [key_light, rim_light],
+    ambient: rgb(r: 0.14, g: 0.16, b: 0.20),
+    sky_bottom: rgb(r: 0.96, g: 0.89, b: 0.79),
+    sky_top: rgb(r: 0.20, g: 0.44, b: 0.84),
+  }
+}
+
+@intent "Construct the default showcase Camera for a given image aspect ratio"
+pub fn default_camera(aspect_ratio: Float where aspect_ratio > 0.0) -> Camera {
+  return make_camera(
+    eye: vec3(x: 0.0, y: 1.32, z: 3.65),
+    target: vec3(x: 0.0, y: 0.22, z: -1.35),
+    vup: vec3(x: 0.0, y: 1.0, z: 0.0),
+    viewport_height: 1.18,
+    aspect_ratio: aspect_ratio,
+  )
+}
+
+@intent "Construct an interactive orbital Camera circling the showcase scene by yaw, pitch (degrees), and distance"
+pub fn orbit_camera(
+  yaw_deg: Float,
+  pitch_deg: Float,
+  distance: Float,
+  aspect_ratio: Float where aspect_ratio > 0.0,
+) -> Camera {
+  let target = vec3(x: 0.0, y: 0.22, z: -1.25)
+  let safe_dist = clamp_f(v: distance, lo: 2.2, hi: 12.0)
+  let safe_pitch = clamp_f(v: pitch_deg, lo: -4.0, hi: 75.0)
+  let yaw = deg_to_rad(yaw_deg)
+  let pitch = deg_to_rad(safe_pitch)
+  let cos_p = cos_approx(pitch)
+  let ex = target.x + safe_dist * cos_p * sin_approx(yaw)
+  let ey = max_floor_eye_y(target.y + safe_dist * sin_approx(pitch))
+  let ez = target.z + safe_dist * cos_p * cos_approx(yaw)
+  return make_camera(
+    eye: vec3(x: ex, y: ey, z: ez),
+    target: target,
+    vup: vec3(x: 0.0, y: 1.0, z: 0.0),
+    viewport_height: 1.18,
+    aspect_ratio: aspect_ratio,
+  )
+}
+
+fn max_floor_eye_y(y: Float) -> Float {
+  if y < -0.25 {
+    return -0.25
+  }
+  return y
+}

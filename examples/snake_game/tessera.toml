@@ -1,0 +1,9 @@
+[package]
+name = "snake_game"
+version = "1.0.0"
+src = "src"
+
+[build]
+target = "rust"
+out_dir = "dist"
+emit_contracts = true

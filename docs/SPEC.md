@@ -176,6 +176,8 @@ tests {
   }
   // Access results as `checks.budget` and `checks.policy`
   ```
+- **Spec-First Skeleton Stubs** (`todo` / `todo("reason")`):
+  - Bottom-type expression unifying with any return type; passes Tier 1 type/effect/import checking with warning `W0701_TODO_STUB` so full multi-module Shells can be validated & audited before filling Cores via `tessera_replace_core`. Blocked from production `tessera build` until implemented.
 
 ---
 

@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use tessera::codegen_rust::{emit_rust_with_options, RustEmitOptions};
+use tessera::codegen_rust::{emit_rust_with_concurrency, ConcurrencyMode, RustEmitOptions};
+use tessera::codegen_wasm::WasmBuildOptions;
 use tessera::checker::ImportedSymbols;
 use tessera::context::{render_audit_view, render_slice_human, render_slice_json};
-use tessera::editor::{delete_tile_in_file, edit_tile_in_file, EditOptions};
+use tessera::editor::{
+    add_test_to_tile_in_file, delete_tile_in_file, edit_tile_in_file, rename_symbol_in_project,
+    replace_tile_core_in_file, EditOptions,
+};
 use tessera::fmt::format_module;
 use tessera::gbnf::{export_ebnf, export_gbnf};
 use tessera::json::JsonValue;
@@ -30,10 +34,13 @@ fn print_usage() {
          \x20 tessera index       <file|dir> [--write]\n\
          \x20 tessera context     <file|dir> <symbol|mod::sym> [--format human|json]\n\
          \x20 tessera audit       <file|dir>\n\
-         \x20 tessera edit        <file.tsr> <tile> (--source <code> | --file <snip.tsr>) [--project <dir>] [--force]\n\
+         \x20 tessera edit        <file.tsr> <tile> (--source <code> | --file <snip.tsr>) [--project <dir>] [--expected-shell <h>] [--expected-core <h>] [--force]\n\
+         \x20 tessera edit-core   <file.tsr> <tile> (--source <body> | --file <snip.tsr>) [--project <dir>] [--expected-shell <h>] [--expected-core <h>] [--force]\n\
+         \x20 tessera add-test    <file.tsr> <tile> (--source <test> | --file <snip.tsr>) [--project <dir>] [--force]\n\
+         \x20 tessera rename      <dir> <symbol|mod::sym> <new_name> [--force]\n\
          \x20 tessera delete-tile <file.tsr> <tile> [--project <dir>] [--force]\n\
          \x20 tessera fmt         <file.tsr> [--write]\n\
-         \x20 tessera build       <file|dir> [--target rust] [-o <out.rs|out_dir>] [--contracts]\n\
+         \x20 tessera build       <file|dir> [--target rust|wasm] [--concurrency threads|sequential|async] [-o <out.rs|out_dir>] [--contracts] [--allow-todo]\n\
          \x20 tessera grammar     [--format gbnf|ebnf]\n\
          \x20 tessera bench       <file|dir>\n\
          \x20 tessera lsp         [--root <dir>]\n\
@@ -48,6 +55,27 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn read_snippet_arg(args: &[String]) -> String {
+    if let Some(s) = flag_value(args, "--source") {
+        s.to_string()
+    } else if let Some(fp) = flag_value(args, "--file") {
+        match fs::read_to_string(fp) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read `{}`: {}", fp, e);
+                process::exit(2);
+            }
+        }
+    } else {
+        let mut buf = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut buf) {
+            eprintln!("error: failed to read snippet from stdin: {}", e);
+            process::exit(2);
+        }
+        buf
+    }
 }
 
 fn load_project_or_exit(path: &str) -> Project {
@@ -119,6 +147,15 @@ fn main() {
                     for d in &m.diagnostics {
                         eprintln!("{}", d.render_human(&m.source));
                     }
+                }
+                if !report.has_errors() {
+                    println!(
+                        "OK (with {} warning(s)): `{}` passed Tier 1 + Tier 2 static verification ({} module(s), {} tile(s)).",
+                        report.total_diagnostics(),
+                        path,
+                        report.modules.len(),
+                        report.total_tiles()
+                    );
                 }
             }
             if report.has_errors() {
@@ -316,6 +353,8 @@ fn main() {
                 allow_add: true,
                 atomic: !force,
                 run_tests: true,
+                expected_shell_hash: flag_value(&args[3..], "--expected-shell").map(|s| s.to_string()),
+                expected_core_hash: flag_value(&args[3..], "--expected-core").map(|s| s.to_string()),
             };
             match edit_tile_in_file(
                 Path::new(file),
@@ -324,6 +363,104 @@ fn main() {
                 proj_root.as_deref(),
                 opts,
             ) {
+                Ok(outcome) => {
+                    print!("{}", outcome.to_json().to_pretty_string());
+                    if !outcome.applied {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "edit-core" => {
+            let (Some(file), Some(tile_name)) = (args.get(1), args.get(2)) else {
+                print_usage();
+                process::exit(2);
+            };
+            let new_body = read_snippet_arg(&args[3..]);
+            let force = args.iter().any(|a| a == "--force");
+            let proj_root = flag_value(&args[3..], "--project").map(PathBuf::from);
+            let opts = EditOptions {
+                allow_add: false,
+                atomic: !force,
+                run_tests: true,
+                expected_shell_hash: flag_value(&args[3..], "--expected-shell").map(|s| s.to_string()),
+                expected_core_hash: flag_value(&args[3..], "--expected-core").map(|s| s.to_string()),
+            };
+            match replace_tile_core_in_file(
+                Path::new(file),
+                tile_name,
+                &new_body,
+                proj_root.as_deref(),
+                opts,
+            ) {
+                Ok(outcome) => {
+                    print!("{}", outcome.to_json().to_pretty_string());
+                    if !outcome.applied {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "add-test" => {
+            let (Some(file), Some(tile_name)) = (args.get(1), args.get(2)) else {
+                print_usage();
+                process::exit(2);
+            };
+            let test_snip = read_snippet_arg(&args[3..]);
+            let force = args.iter().any(|a| a == "--force");
+            let proj_root = flag_value(&args[3..], "--project").map(PathBuf::from);
+            let opts = EditOptions {
+                allow_add: false,
+                atomic: !force,
+                run_tests: true,
+                expected_shell_hash: flag_value(&args[3..], "--expected-shell").map(|s| s.to_string()),
+                expected_core_hash: flag_value(&args[3..], "--expected-core").map(|s| s.to_string()),
+            };
+            match add_test_to_tile_in_file(
+                Path::new(file),
+                tile_name,
+                &test_snip,
+                proj_root.as_deref(),
+                opts,
+            ) {
+                Ok(outcome) => {
+                    print!("{}", outcome.to_json().to_pretty_string());
+                    if !outcome.applied {
+                        process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "rename" => {
+            let (Some(dir), Some(symbol), Some(new_name)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                print_usage();
+                process::exit(2);
+            };
+            let force = args.iter().any(|a| a == "--force");
+            let p = Path::new(dir);
+            let root = if p.is_dir() {
+                if let Some(m) = Manifest::load_from_dir(p) {
+                    m.resolve_src_path(p)
+                } else {
+                    p.to_path_buf()
+                }
+            } else {
+                p.to_path_buf()
+            };
+            match rename_symbol_in_project(&root, symbol, new_name, true, !force) {
                 Ok(outcome) => {
                     print!("{}", outcome.to_json().to_pretty_string());
                     if !outcome.applied {
@@ -403,18 +540,27 @@ fn main() {
             let target = flag_value(&args[2..], "--target")
                 .or_else(|| manifest.as_ref().map(|m| m.target.as_str()))
                 .unwrap_or("rust");
-            if !matches!(target, "rust" | "rs") {
+            if !matches!(target, "rust" | "rs" | "wasm") {
                 eprintln!(
-                    "error: unsupported build target `{}` (supported: `rust`).",
+                    "error: unsupported build target `{}` (supported: `rust`, `wasm`).",
                     target
                 );
                 process::exit(2);
             }
             let emit_contracts = args.iter().any(|a| a == "--contracts")
                 || manifest.as_ref().is_some_and(|m| m.emit_contracts);
-            let opts = RustEmitOptions {
-                emit_contracts,
-                standalone: !p.is_dir(),
+            let allow_todo = args.iter().any(|a| a == "--allow-todo");
+            let concurrency = match flag_value(&args[2..], "--concurrency").unwrap_or("threads") {
+                "threads" | "os" => ConcurrencyMode::Threads,
+                "sequential" | "seq" => ConcurrencyMode::Sequential,
+                "async" => ConcurrencyMode::Async,
+                other => {
+                    eprintln!(
+                        "error: unsupported `--concurrency` mode `{}` (use `threads`, `sequential`, or `async`).",
+                        other
+                    );
+                    process::exit(2);
+                }
             };
             let proj = load_project_or_exit(path);
             let check = proj.check_all();
@@ -426,13 +572,66 @@ fn main() {
                 }
                 process::exit(1);
             }
-            if p.is_dir() {
+            let stubs = proj.stub_tiles();
+            if !allow_todo && !stubs.is_empty() {
+                eprintln!(
+                    "error: cannot build production artifact while {} `todo` stub tile(s) remain:\n  - {}\nPass `--allow-todo` to emit stubbed code anyway.",
+                    stubs.len(),
+                    stubs.join("\n  - ")
+                );
+                process::exit(1);
+            }
+            if target == "wasm" {
+                let pkg_name = manifest
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .or_else(|| {
+                        p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_else(|| "tessera_app".to_string());
+                let default_out = if p.is_dir() {
+                    manifest
+                        .as_ref()
+                        .map(|m| p.join(format!("{}_wasm", m.out_dir)))
+                        .unwrap_or_else(|| p.join("dist_wasm"))
+                } else {
+                    PathBuf::from("dist_wasm")
+                };
+                let out_dir = out_opt.map(PathBuf::from).unwrap_or(default_out);
+                let wopts = WasmBuildOptions {
+                    emit_contracts,
+                    package_name: pkg_name,
+                    opt_level: "3".to_string(),
+                };
+                match proj.build_wasm_dir_with_options(&out_dir, &wopts) {
+                    Ok(rep) => {
+                        println!(
+                            "Built WebAssembly module -> `{}` ({:.1} KB, {} exported fn(s))",
+                            rep.wasm_path.display(),
+                            rep.wasm_bytes as f64 / 1024.0,
+                            rep.exported_functions.len()
+                        );
+                        println!("Built JS ES module bridge -> `{}`", rep.js_bridge_path.display());
+                        println!("Built file:// inline bundle -> `{}`", rep.inline_js_path.display());
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        process::exit(1);
+                    }
+                }
+            } else if p.is_dir() {
+                let opts = RustEmitOptions {
+                    emit_contracts,
+                    standalone: false,
+                };
                 let default_out = manifest
                     .as_ref()
                     .map(|m| p.join(&m.out_dir))
                     .unwrap_or_else(|| PathBuf::from("dist"));
                 let out_dir = out_opt.map(PathBuf::from).unwrap_or(default_out);
-                match proj.build_rust_dir_with_options(&out_dir, opts) {
+                match proj.build_rust_dir_with_concurrency(&out_dir, opts, concurrency) {
                     Ok(files) => {
                         for f in files {
                             println!("Built Rust module -> `{}`", f.display());
@@ -444,7 +643,11 @@ fn main() {
                     }
                 }
             } else if let Some(m) = proj.modules.first().and_then(|lm| lm.module.as_ref()) {
-                let rs = emit_rust_with_options(m, &ImportedSymbols::default(), opts);
+                let opts = RustEmitOptions {
+                    emit_contracts,
+                    standalone: true,
+                };
+                let rs = emit_rust_with_concurrency(m, &ImportedSymbols::default(), opts, concurrency);
                 if let Some(op) = out_opt {
                     if let Err(e) = fs::write(op, rs) {
                         eprintln!("error: failed to write `{}`: {}", op, e);

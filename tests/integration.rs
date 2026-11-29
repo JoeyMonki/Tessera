@@ -388,14 +388,14 @@ fn mcp_server_jsonrpc_handles_initialize_list_and_tools() {
         Some("tessera-mcp")
     );
 
-    // 2. tools/list returns all 8 tools
+    // 2. tools/list returns all 11 tools
     let list_req = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
     let list_resp = handle_mcp_request(&list_req, &root).expect("tools/list response");
     let tools = match list_resp.get("result").and_then(|r| r.get("tools")) {
         Some(JsonValue::Array(arr)) => arr,
         other => panic!("Expected tools array, got {:?}", other),
     };
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
 
     // 3. tools/call -> tessera_test on ledger_app
     let call_req = parse_json(

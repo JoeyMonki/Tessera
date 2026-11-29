@@ -1223,6 +1223,27 @@ impl<'a> Parser<'a> {
                     span: tok.span.merge(end),
                 })
             }
+            TokenKind::Todo => {
+                self.advance();
+                if self.eat(&TokenKind::LParen) {
+                    let msg = if self.at(&TokenKind::RParen) {
+                        None
+                    } else {
+                        let (m, _) = self.expect_string("todo message")?;
+                        Some(m)
+                    };
+                    let end = self.expect(TokenKind::RParen, "`)`")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::Todo(msg),
+                        span: tok.span.merge(end),
+                    })
+                } else {
+                    Ok(Expr {
+                        kind: ExprKind::Todo(None),
+                        span: tok.span,
+                    })
+                }
+            }
             TokenKind::LBrace => {
                 let blk = self.parse_block()?;
                 let span = blk.span;

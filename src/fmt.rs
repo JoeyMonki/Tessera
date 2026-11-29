@@ -23,10 +23,57 @@ pub fn format_module(module: &ModuleFile) -> String {
 /// Format only a Tile's public Shell (omitting function bodies and test implementations).
 /// Used by `tessera context` (minimal AI context slices) and `tessera audit` (human contract review).
 pub fn format_tile_shell(tile: &Tile) -> String {
-    format_tile(tile, true)
+    format_tile_with_mode(tile, TileFormatMode::ShellDisplay)
+}
+
+/// Format only a Tile's pure contract Shell (independent of body AND test count)
+/// so `shell_hash` stays 100% invariant when editing bodies, implementing `todo` stubs, or adding tests.
+pub fn format_tile_shell_canonical(tile: &Tile) -> String {
+    format_tile_with_mode(tile, TileFormatMode::ShellHash)
+}
+
+/// Format only a function Tile's implementation body (empty for type/effect tiles).
+pub fn format_tile_body(tile: &Tile) -> String {
+    match &tile.kind {
+        TileKind::Fn(f) => format_block(&f.body, 0),
+        _ => String::new(),
+    }
+}
+
+/// Format only a function Tile's inline `tests { ... }` block (empty if none or non-fn).
+pub fn format_tile_tests(tile: &Tile) -> String {
+    match &tile.kind {
+        TileKind::Fn(f) if !f.tests.is_empty() => {
+            let mut out = String::from("tests {\n");
+            for item in &f.tests {
+                out.push_str(&format_test_item(item, 1));
+            }
+            out.push_str("}\n");
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileFormatMode {
+    Full,
+    ShellDisplay,
+    ShellHash,
 }
 
 pub fn format_tile(tile: &Tile, shell_only: bool) -> String {
+    format_tile_with_mode(
+        tile,
+        if shell_only {
+            TileFormatMode::ShellDisplay
+        } else {
+            TileFormatMode::Full
+        },
+    )
+}
+
+fn format_tile_with_mode(tile: &Tile, mode: TileFormatMode) -> String {
     let mut out = String::new();
     for attr in &tile.attrs {
         out.push_str(&format!("@{} {:?}\n", attr.name, attr.value));
@@ -132,21 +179,28 @@ pub fn format_tile(tile: &Tile, shell_only: bool) -> String {
                 }
                 out.push_str("  }\n");
             }
-            if shell_only {
-                let case_count = f.tests.iter().filter(|t| matches!(t, TestItem::Case { .. })).count();
-                let prop_count = f.tests.iter().filter(|t| matches!(t, TestItem::Property { .. })).count();
-                out.push_str(&format!(
-                    "{{ /* implementation elided — {} case(s), {} property(s) */ }}\n",
-                    case_count, prop_count
-                ));
-            } else {
-                out.push_str(&format!("{}\n", format_block(&f.body, 0)));
-                if !f.tests.is_empty() {
-                    out.push_str("tests {\n");
-                    for item in &f.tests {
-                        out.push_str(&format_test_item(item, 1));
+            match mode {
+                TileFormatMode::ShellHash => {
+                    out.push_str("{ /* shell */ }\n");
+                }
+                TileFormatMode::ShellDisplay => {
+                    let case_count = f.tests.iter().filter(|t| matches!(t, TestItem::Case { .. })).count();
+                    let prop_count = f.tests.iter().filter(|t| matches!(t, TestItem::Property { .. })).count();
+                    let stub_tag = if tile.is_stub() { "STUB (todo); " } else { "" };
+                    out.push_str(&format!(
+                        "{{ /* {}implementation elided — {} case(s), {} property(s) */ }}\n",
+                        stub_tag, case_count, prop_count
+                    ));
+                }
+                TileFormatMode::Full => {
+                    out.push_str(&format!("{}\n", format_block(&f.body, 0)));
+                    if !f.tests.is_empty() {
+                        out.push_str("tests {\n");
+                        for item in &f.tests {
+                            out.push_str(&format_test_item(item, 1));
+                        }
+                        out.push_str("}\n");
                     }
-                    out.push_str("}\n");
                 }
             }
         }
@@ -376,6 +430,10 @@ pub fn format_expr(expr: &Expr, level: usize) -> String {
         ExprKind::Return(val) => match val {
             Some(v) => format!("return {}", format_expr(v, level)),
             None => "return".into(),
+        },
+        ExprKind::Todo(msg) => match msg {
+            Some(m) => format!("todo({:?})", m),
+            None => "todo".into(),
         },
     }
 }

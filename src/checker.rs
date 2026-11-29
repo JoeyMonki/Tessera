@@ -1463,6 +1463,17 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Never
             }
+            ExprKind::Todo(msg) => {
+                let detail = match msg {
+                    Some(m) => format!("Unimplemented `todo({:?})` skeleton stub.", m),
+                    None => "Unimplemented `todo` skeleton stub.".to_string(),
+                };
+                self.emit(
+                    Diagnostic::warning("W0701_TODO_STUB", expr.span, detail)
+                        .with_fix("Replace the function body using `tessera_replace_core` or `tessera edit-core`."),
+                );
+                Ty::Never
+            }
         }
     }
 

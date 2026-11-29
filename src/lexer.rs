@@ -38,6 +38,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn run(&mut self) {
+        // Skip optional UTF-8 BOM (EF BB BF) common on Windows editors/PowerShell
+        if self.bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.pos = 3;
+        }
         while let Some(b) = self.peek() {
             match b {
                 b' ' | b'\t' | b'\r' | b'\n' => {
@@ -248,6 +252,7 @@ impl<'a> Lexer<'a> {
             "for" => TokenKind::For,
             "in" => TokenKind::In,
             "parallel" => TokenKind::Parallel,
+            "todo" => TokenKind::Todo,
             "and" => TokenKind::And,
             "or" => TokenKind::Or,
             "not" => TokenKind::Not,

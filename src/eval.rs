@@ -971,6 +971,13 @@ impl<'a> Sandbox<'a> {
                 },
                 None => EvalFlow::Return(Value::Unit),
             },
+            ExprKind::Todo(msg) => {
+                let text = match msg {
+                    Some(m) => format!("Reached unimplemented `todo({:?})` stub.", m),
+                    None => "Reached unimplemented `todo` stub.".to_string(),
+                };
+                EvalFlow::runtime_err("E0503_TODO_UNIMPLEMENTED", expr.span, text)
+            }
         }
     }
 

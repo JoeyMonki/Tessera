@@ -26,9 +26,12 @@ Every design choice in Tessera directly targets these three bottlenecks.
 Abandoning text files completely (e.g., storing source strictly in a database) causes massive friction with Git, PR reviews, and existing IDEs.
 Tessera adopts a **Hybrid Representation**:
 * **On Disk (Source of Truth)**: Clean, deterministically formatted `.tsr` text files enforced by `tessera fmt`, 100% compatible with Git.
-* **In Tooling (Semantic Graph Index)**: The compiler maintains `.tessera/graph.json`, indexing every top-level definition as a content-addressed **Tile**:
-  * `shell_hash` = `hash(@intent + signature + uses + requires + ensures)`
-  * `core_hash` = `hash(function body + tests)`
+* **In Tooling (Scope-Aware AST Semantic Graph & Incremental Cache)**: The compiler builds a compiler-accurate, shadowing-safe AST symbol graph (zero text matching) and maintains fingerprint-verified `.tessera/graph.json` plus an in-memory `ProjectCache` for MCP/LSP servers, indexing every top-level definition as a content-addressed **Tile** with decoupled hashes:
+  * `shell_hash` = `hash(@intent + visibility + signature + uses + requires + ensures)` (invariant to body edits, `todo` stub completion, and test additions)
+  * `body_hash` = `hash(function body)`
+  * `tests_hash` = `hash(inline tests)`
+  * `core_hash` = `hash(body + tests)`
+  * Semantic editing primitives (`tessera_edit_tile`, `tessera_replace_core`, `tessera_add_test`, `tessera_rename_symbol`) support optimistic CAS hash locks (`expected_shell_hash` / `expected_core_hash`) and cross-module incremental verification with automatic rollback whenever a `shell_hash` change breaks downstream callers.
 
 ### 2.2 Two Major Wins from Shell / Core Separation
 1. **Minimal Context Slicing**
@@ -127,9 +130,10 @@ The biggest obstacle for a new language is unfamiliarity in pretraining corpora.
 * **Compiler & Toolchain Language**: **Pure Rust (zero external crate dependencies)**
   - Sub-millisecond startup for high-frequency agent tool calls, single static binary, instant builds, and clean algebraic representations for AST / Checker / Prover / Evaluator.
 * **Execution Backends**:
-  - **Built-in Deterministic Tree-Walking Sandbox**: Native effect mocking, call-trace recording, `ensures` checking, and property fuzzing with shrinking.
-  - **Rust Code Generator (`tessera build --target rust`)**: Lowers `uses [...]` into explicit `&dyn <Effect>Effect` capability traits and `parallel { ... }` into `std::thread::scope`, eliminating function coloring naturally while preserving native checked `i64`/`f64` arithmetic, auto-boxed recursive ADTs, and optional runtime `--contracts` assertions.
+  - **Built-in Deterministic Tree-Walking Sandbox**: Native effect mocking, call-trace recording, `ensures` checking, `todo` stub trapping (`E0503`), and property fuzzing with shrinking.
+  - **Rust Code Generator (`tessera build --target rust [--concurrency threads|sequential|async] [--contracts]`)**: Lowers `uses [...]` into explicit `&dyn <Effect>Effect` capability traits (or `TsrFuture<'_, R>` async traits under `--concurrency async`), lowers `parallel { ... }` into `std::thread::scope` (OS threads), sequential evaluation (Wasm), or zero-`unsafe` concurrent future polling (`tsr_poll_fn` / `tsr_block_on`), backed by copy-on-write $O(\log n)$ `Arc<BTreeMap>` `TsrMap<K, V>` with `TsrOrd`, checked `i64`/`f64` arithmetic, auto-boxed recursive ADTs, and optional runtime `ensures` assertions.
+  - **WebAssembly Code Generator (`tessera build --target wasm [--contracts]`)**: Compiles verified multi-module projects to zero-dependency `wasm32-unknown-unknown` binaries paired with an ES module JS bridge (`tessera_wasm.js`) and a self-contained `file://` inline bundle (`tessera_wasm_inline.js`).
 * **Agent & IDE Surfaces**:
-  - **CLI**: `init`, `check`, `test`, `prove`, `index`, `context`, `audit`, `edit`, `delete-tile`, `fmt`, `build`, `grammar`, `bench`, `lsp`, `mcp`
-  - **MCP Server (`tessera mcp`)**: Native stdio JSON-RPC 2.0 server for coding agents
-  - **LSP Server (`tessera lsp`)** + **VSCode Extension**: Real-time diagnostics, hover previews, cross-file go-to-definition, document symbols, and formatting
+  - **CLI**: `init`, `check`, `test`, `prove`, `index`, `context`, `audit`, `edit`, `edit-core`, `add-test`, `rename`, `delete-tile`, `fmt`, `build`, `grammar`, `bench`, `lsp`, `mcp`
+  - **MCP Server (`tessera mcp`)**: Stateful stdio JSON-RPC 2.0 server with incremental `ProjectCache` and 11 tools for coding agents
+  - **LSP Server (`tessera lsp`)** + **VSCode Extension**: Incremental-cached real-time diagnostics, hover previews, cross-file go-to-definition, document symbols, and formatting

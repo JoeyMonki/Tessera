@@ -7,7 +7,7 @@ use crate::checker::{check_module_with_imports, ImportedSymbols};
 use crate::diagnostic::Severity;
 use crate::fmt::{format_module, format_tile_shell};
 use crate::json::{parse_json, JsonValue};
-use crate::project::Project;
+use crate::project::ProjectCache;
 use crate::prover::prove_module_with_imports;
 use crate::span::SourceFile;
 use crate::check_source;
@@ -16,6 +16,7 @@ use crate::check_source;
 pub struct LspServer {
     pub workspace_root: Option<PathBuf>,
     pub documents: HashMap<String, String>,
+    pub project_cache: ProjectCache,
     pub shutdown_requested: bool,
 }
 
@@ -24,6 +25,7 @@ impl LspServer {
         Self {
             workspace_root,
             documents: HashMap::new(),
+            project_cache: ProjectCache::new(),
             shutdown_requested: false,
         }
     }
@@ -106,6 +108,9 @@ impl LspServer {
                     .and_then(|t| t.get("uri"))
                     .and_then(|v| v.as_str())
                 {
+                    if let Some(pb) = uri_to_path(uri) {
+                        self.project_cache.invalidate_file(&pb);
+                    }
                     if let Some(text) = self.documents.get(uri).cloned() {
                         return vec![self.diagnose_document(uri, &text)];
                     }
@@ -162,12 +167,12 @@ impl LspServer {
         }
     }
 
-    fn diagnose_document(&self, uri: &str, text: &str) -> JsonValue {
+    fn diagnose_document(&mut self, uri: &str, text: &str) -> JsonValue {
         let mut outcome = check_source(uri, text);
-        // If inside a workspace with imports, resolve cross-module symbols too
-        if let (Some(root), Some(m)) = (&self.workspace_root, &outcome.module) {
+        // If inside a workspace with imports, resolve cross-module symbols too (via incremental cache)
+        if let (Some(root), Some(m)) = (self.workspace_root.clone(), &outcome.module) {
             if !m.imports.is_empty() {
-                if let Ok(proj) = Project::load(root) {
+                if let Ok((proj, _)) = self.project_cache.load_project(&root) {
                     let mod_name = m.module_path.join(".");
                     if let Some(&idx) = proj.module_index.get(&mod_name) {
                         let (imports, imp_diags) = proj.resolve_explicit_imports(idx);
@@ -231,22 +236,22 @@ impl LspServer {
         ])
     }
 
-    fn handle_hover(&self, params: Option<&JsonValue>) -> Option<JsonValue> {
+    fn handle_hover(&mut self, params: Option<&JsonValue>) -> Option<JsonValue> {
         let (uri, line, col) = extract_uri_pos(params)?;
-        let text = self.documents.get(uri)?;
-        let word = word_at_position(text, line, col)?;
+        let text = self.documents.get(uri)?.clone();
+        let word = word_at_position(&text, line, col)?;
 
         // Check current document first
-        let outcome = check_source(uri, text);
+        let outcome = check_source(uri, &text);
         if let Some(m) = &outcome.module {
             if let Some(tile) = m.tiles.iter().find(|t| t.name() == word) {
                 return Some(hover_for_tile(tile, &m.module_path.join(".")));
             }
         }
 
-        // Fall back to project-wide lookup
-        if let Some(root) = &self.workspace_root {
-            if let Ok(proj) = Project::load(root) {
+        // Fall back to project-wide lookup (via incremental cache)
+        if let Some(root) = self.workspace_root.clone() {
+            if let Ok((proj, _)) = self.project_cache.load_project(&root) {
                 if let Some((lm, tile)) = proj.find_tile(&word) {
                     return Some(hover_for_tile(tile, &lm.module_name));
                 }
@@ -255,12 +260,12 @@ impl LspServer {
         None
     }
 
-    fn handle_definition(&self, params: Option<&JsonValue>) -> Option<JsonValue> {
+    fn handle_definition(&mut self, params: Option<&JsonValue>) -> Option<JsonValue> {
         let (uri, line, col) = extract_uri_pos(params)?;
-        let text = self.documents.get(uri)?;
-        let word = word_at_position(text, line, col)?;
+        let text = self.documents.get(uri)?.clone();
+        let word = word_at_position(&text, line, col)?;
 
-        let outcome = check_source(uri, text);
+        let outcome = check_source(uri, &text);
         if let Some(m) = &outcome.module {
             if let Some(tile) = m.tiles.iter().find(|t| t.name() == word) {
                 let (sl, sc) = outcome.source.line_col_utf16(tile.span.start);
@@ -272,8 +277,8 @@ impl LspServer {
             }
         }
 
-        if let Some(root) = &self.workspace_root {
-            if let Ok(proj) = Project::load(root) {
+        if let Some(root) = self.workspace_root.clone() {
+            if let Ok((proj, _)) = self.project_cache.load_project(&root) {
                 if let Some((lm, tile)) = proj.find_tile(&word) {
                     let (sl, sc) = lm.source.line_col_utf16(tile.span.start);
                     let (el, ec) = lm.source.line_col_utf16(tile.span.end);

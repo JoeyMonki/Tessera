@@ -593,11 +593,17 @@ impl<'a> Prover<'a> {
         // Verify simple scalar `ensures(res)` predicates statically when returning `Int`
         // NOTE: `ensures` references the function's input parameters (`initial_state`),
         // never local variables that may have shadowed a parameter inside the body.
+        let has_todo = block_contains_todo(&f.body);
         if let Some(ens) = &f.ensures {
             if f.return_type.name == "Int" && !return_intervals.is_empty() {
                 let mut combined = return_intervals[0].0;
                 for (iv, _) in return_intervals.iter().skip(1) {
                     combined = combined.join(*iv);
+                }
+                if has_todo {
+                    // Unimplemented `todo` branch may return anything once implemented;
+                    // never emit a false `PROVEN` certificate on a partial stub.
+                    combined = Interval::top();
                 }
                 for pred in &ens.predicates {
                     self.check_ensures_pred(
@@ -785,6 +791,9 @@ impl<'a> Prover<'a> {
         }
         if let Some(tail) = &block.tail {
             let _ = self.analyze_expr(tail, state, tile_id, return_intervals);
+            if matches!(tail.kind, ExprKind::Return(_) | ExprKind::Todo(_)) {
+                always_returns = true;
+            }
         }
         always_returns
     }
@@ -840,7 +849,7 @@ impl<'a> Prover<'a> {
         }
 
         let _ = self.analyze_expr(expr, state, tile_id, return_intervals);
-        matches!(expr.kind, ExprKind::Return(_))
+        matches!(expr.kind, ExprKind::Return(_) | ExprKind::Todo(_))
     }
 
     fn analyze_expr(

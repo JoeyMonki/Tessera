@@ -32,6 +32,7 @@ pub enum TokenKind {
     For,
     In,
     Parallel,
+    Todo,
     And,
     Or,
     Not,

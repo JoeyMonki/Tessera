@@ -45,6 +45,84 @@ impl Tile {
             .find(|a| a.name == "intent")
             .map(|a| a.value.as_str())
     }
+
+    /// Returns `true` if this Tile is a function skeleton whose body contains `todo`.
+    pub fn is_stub(&self) -> bool {
+        match &self.kind {
+            TileKind::Fn(f) => block_contains_todo(&f.body),
+            _ => false,
+        }
+    }
+}
+
+pub fn block_contains_todo(b: &Block) -> bool {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { value, .. } => {
+                if expr_contains_todo(value) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                if expr_contains_todo(v) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: None, .. } => {}
+            Stmt::For { iter, body, .. } => {
+                if expr_contains_todo(iter) || block_contains_todo(body) {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                if expr_contains_todo(expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    b.tail.as_deref().is_some_and(expr_contains_todo)
+}
+
+pub fn expr_contains_todo(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Todo(_) => true,
+        ExprKind::ListLit(xs) => xs.iter().any(expr_contains_todo),
+        ExprKind::FieldAccess { target, .. } => expr_contains_todo(target),
+        ExprKind::Call { callee, args } => {
+            expr_contains_todo(callee) || args.iter().any(|a| expr_contains_todo(&a.value))
+        }
+        ExprKind::RecordLit { fields, .. } => fields.iter().any(|(_, v, _)| expr_contains_todo(v)),
+        ExprKind::RecordUpdate { base, updates } => {
+            expr_contains_todo(base) || updates.iter().any(|(_, v, _)| expr_contains_todo(v))
+        }
+        ExprKind::Lambda { body, .. } => expr_contains_todo(body),
+        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => expr_contains_todo(expr),
+        ExprKind::Binary { left, right, .. } => {
+            expr_contains_todo(left) || expr_contains_todo(right)
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_contains_todo(cond)
+                || block_contains_todo(then_block)
+                || else_branch.as_deref().is_some_and(expr_contains_todo)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_contains_todo(scrutinee) || arms.iter().any(|a| expr_contains_todo(&a.body))
+        }
+        ExprKind::Parallel { branches } => branches.iter().any(|(_, b, _)| expr_contains_todo(b)),
+        ExprKind::Block(blk) => block_contains_todo(blk),
+        ExprKind::Return(val) => val.as_deref().is_some_and(expr_contains_todo),
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_) => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +435,7 @@ pub enum ExprKind {
     },
     Block(Block),
     Return(Option<Box<Expr>>),
+    Todo(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -50,7 +50,7 @@ eq-expr      ::= cmp-expr (ws ("==" | "!=") ws cmp-expr)*
 cmp-expr     ::= term-expr (ws ("<=" | ">=" | "<" | ">") ws term-expr)*
 term-expr    ::= factor-expr (ws ("+" | "-") ws factor-expr)*
 factor-expr  ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*
-unary-expr   ::= ("-" ws | "not" ws1) unary-expr | postfix-expr
+unary-expr   ::= ("-" ws | "not" ws1) unary-expr | todo-expr | postfix-expr
 
 postfix-expr ::= primary-expr (
                    "." ident
@@ -67,7 +67,7 @@ cond-eq-expr      ::= cond-cmp-expr (ws ("==" | "!=") ws cond-cmp-expr)*
 cond-cmp-expr     ::= cond-term-expr (ws ("<=" | ">=" | "<" | ">") ws cond-term-expr)*
 cond-term-expr    ::= cond-factor-expr (ws ("+" | "-") ws cond-factor-expr)*
 cond-factor-expr  ::= cond-unary-expr (ws ("*" | "/" | "%") ws cond-unary-expr)*
-cond-unary-expr   ::= ("-" ws | "not" ws1) cond-unary-expr | cond-postfix-expr
+cond-unary-expr   ::= ("-" ws | "not" ws1) cond-unary-expr | todo-expr | cond-postfix-expr
 cond-postfix-expr ::= cond-primary-expr (
                         "." ident
                       | "." type-ident
@@ -119,6 +119,7 @@ if-expr      ::= "if" ws1 cond-expr ws block (ws "else" (ws1 if-expr | ws block)
 match-expr   ::= "match" ws1 cond-expr ws "{" ws match-arm (ws "," ws match-arm)* (ws ",")? ws "}"
 match-arm    ::= pattern ws "=>" ws expr
 parallel-expr::= "parallel" ws "{" ws field-inits? ws "}"
+todo-expr    ::= "todo" ("(" ws string-lit? ws ")")?
 
 pattern      ::= "_"
                | "()"

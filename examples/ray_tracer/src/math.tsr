@@ -1,0 +1,481 @@
+module rt.math
+
+// Tessera v1.0 Ray Tracer — Pure 3D Vector, Color, Optics, and Numerical Math Layer
+
+pub type Vec3 = record {
+  x: Float,
+  y: Float,
+  z: Float,
+}
+
+pub type Color = record {
+  r: Float,
+  g: Float,
+  b: Float,
+}
+
+pub type Ray = record {
+  origin: Vec3,
+  dir: Vec3,
+}
+
+@intent "Return the absolute value of a finite Float"
+pub fn abs_f(x: Float) -> Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+@intent "Return the minimum of two Floats"
+pub fn min_f(a: Float, b: Float) -> Float {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+@intent "Return the maximum of two Floats"
+pub fn max_f(a: Float, b: Float) -> Float {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+@intent "Clamp a Float into the closed interval [lo, hi]"
+pub fn clamp_f(v: Float, lo: Float, hi: Float) -> Float {
+  if v < lo {
+    return lo
+  }
+  if v > hi {
+    return hi
+  }
+  return v
+}
+
+fn int_to_float_pos(n: Int, bit_val: Float) -> Float {
+  if n <= 0 {
+    return 0.0
+  }
+  let half = n / 2
+  let rem = n % 2
+  let rest = int_to_float_pos(n: half, bit_val: bit_val * 2.0)
+  if rem != 0 {
+    return rest + bit_val
+  }
+  return rest
+}
+
+@intent "Convert an Int to an exact finite Float via O(log n) binary decomposition"
+pub fn int_to_float(n: Int) -> Float {
+  if n == 0 {
+    return 0.0
+  }
+  if n < 0 {
+    return -int_to_float_pos(n: -n, bit_val: 1.0)
+  }
+  return int_to_float_pos(n: n, bit_val: 1.0)
+}
+tests {
+  case "converts positive, zero, and negative integers accurately" {
+    expect int_to_float(0) == 0.0
+    expect int_to_float(42) == 42.0
+    expect int_to_float(-137) == -137.0
+    expect int_to_float(1024) == 1024.0
+  }
+  property "int_to_float preserves addition linearity" (a: Int where a >= -500 and a <= 500, b: Int where b >= -500 and b <= 500) {
+    expect int_to_float(a + b) == int_to_float(a) + int_to_float(b)
+  }
+}
+
+fn trunc_pos_bits(rem: Float, bit_i: Int, bit_f: Float, acc: Int) -> Int {
+  if bit_i <= 0 {
+    return acc
+  }
+  let next_i = bit_i / 2
+  let next_f = bit_f / 2.0
+  if rem >= bit_f {
+    return trunc_pos_bits(rem: rem - bit_f, bit_i: next_i, bit_f: next_f, acc: acc + bit_i)
+  }
+  return trunc_pos_bits(rem: rem, bit_i: next_i, bit_f: next_f, acc: acc)
+}
+
+@intent "Compute mathematical floor(x) as an Int for coordinates in [-1048575, 1048575]"
+pub fn floor_int(x: Float) -> Int {
+  if x >= 0.0 {
+    if x >= 1048575.0 {
+      return 1048575
+    }
+    return trunc_pos_bits(rem: x, bit_i: 524288, bit_f: 524288.0, acc: 0)
+  }
+  let pos = -x
+  if pos >= 1048575.0 {
+    return -1048575
+  }
+  let t = trunc_pos_bits(rem: pos, bit_i: 524288, bit_f: 524288.0, acc: 0)
+  if int_to_float(t) < pos {
+    return -(t + 1)
+  }
+  return -t
+}
+tests {
+  case "floor_int handles positive, negative, and exact integer boundaries" {
+    expect floor_int(0.0) == 0
+    expect floor_int(2.9) == 2
+    expect floor_int(3.0) == 3
+    expect floor_int(-0.1) == -1
+    expect floor_int(-2.0) == -2
+    expect floor_int(-2.01) == -3
+  }
+}
+
+fn sqrt_iter(x: Float, guess: Float, steps: Int) -> Float {
+  if steps <= 0 {
+    return guess
+  }
+  if guess <= 0.0 {
+    return 0.0
+  }
+  let next = (guess + x / guess) / 2.0
+  if abs_f(next - guess) < 0.000000000001 {
+    return next
+  }
+  return sqrt_iter(x: x, guess: next, steps: steps - 1)
+}
+
+@intent "Compute the square root of a non-negative Float via guarded Newton-Raphson iteration"
+pub fn sqrt_approx(x: Float) -> Float {
+  if x <= 0.0 {
+    return 0.0
+  }
+  let init = if x >= 1.0 { x / 2.0 } else { 1.0 }
+  return sqrt_iter(x: x, guess: init, steps: 48)
+}
+tests {
+  case "sqrt_approx converges accurately on small and large inputs" {
+    expect sqrt_approx(0.0) == 0.0
+    expect sqrt_approx(-5.0) == 0.0
+    expect abs_f(sqrt_approx(2.0) - 1.414213562373) < 0.00000001
+    expect abs_f(sqrt_approx(0.25) - 0.5) < 0.00000001
+    expect abs_f(sqrt_approx(144.0) - 12.0) < 0.00000001
+  }
+}
+
+@intent "Raise a Float base to a non-negative Int exponent via binary exponentiation"
+pub fn pow_int(base: Float, exp: Int where exp >= 0) -> Float {
+  if exp <= 0 {
+    return 1.0
+  }
+  let half = pow_int(base: base, exp: exp / 2)
+  let sq = half * half
+  if exp % 2 != 0 {
+    return sq * base
+  }
+  return sq
+}
+
+@intent "Quantize a linear/encoded [0.0, 1.0] channel Float into a statically proven 8-bit integer [0, 255]"
+pub fn float_to_byte(c: Float) -> Int
+  ensures(res) {
+    res >= 0 and res <= 255
+  }
+{
+  let clamped = clamp_f(v: c, lo: 0.0, hi: 1.0)
+  let scaled = clamped * 255.0 + 0.5
+  let b7 = if scaled >= 128.0 { 128 } else { 0 }
+  let r7 = if scaled >= 128.0 { scaled - 128.0 } else { scaled }
+  let b6 = if r7 >= 64.0 { 64 } else { 0 }
+  let r6 = if r7 >= 64.0 { r7 - 64.0 } else { r7 }
+  let b5 = if r6 >= 32.0 { 32 } else { 0 }
+  let r5 = if r6 >= 32.0 { r6 - 32.0 } else { r6 }
+  let b4 = if r5 >= 16.0 { 16 } else { 0 }
+  let r4 = if r5 >= 16.0 { r5 - 16.0 } else { r5 }
+  let b3 = if r4 >= 8.0 { 8 } else { 0 }
+  let r3 = if r4 >= 8.0 { r4 - 8.0 } else { r4 }
+  let b2 = if r3 >= 4.0 { 4 } else { 0 }
+  let r2 = if r3 >= 4.0 { r3 - 4.0 } else { r3 }
+  let b1 = if r2 >= 2.0 { 2 } else { 0 }
+  let r1 = if r2 >= 2.0 { r2 - 2.0 } else { r2 }
+  let b0 = if r1 >= 1.0 { 1 } else { 0 }
+  return clamp(value: b7 + b6 + b5 + b4 + b3 + b2 + b1 + b0, low: 0, high: 255)
+}
+tests {
+  case "float_to_byte clamps out-of-range values and rounds midpoint accurately" {
+    expect float_to_byte(-0.5) == 0
+    expect float_to_byte(0.0) == 0
+    expect float_to_byte(0.5) == 128
+    expect float_to_byte(1.0) == 255
+    expect float_to_byte(3.7) == 255
+  }
+  property "float_to_byte stays within [0, 255] and is monotonic" (a: Int where a >= -50 and a <= 150, b: Int where b >= -50 and b <= 150) {
+    let fa = int_to_float(a) / 100.0
+    let fb = int_to_float(b) / 100.0
+    let ba = float_to_byte(fa)
+    let bb = float_to_byte(fb)
+    expect ba >= 0 and ba <= 255
+    expect (a <= b and ba <= bb) or (a > b and ba >= bb)
+  }
+}
+
+@intent "Apply gamma 2.0 encoding (sqrt) to a clamped linear light channel"
+pub fn gamma_encode(c: Float) -> Float {
+  return sqrt_approx(clamp_f(v: c, lo: 0.0, hi: 1.0))
+}
+
+@intent "Construct a 3D vector"
+pub fn vec3(x: Float, y: Float, z: Float) -> Vec3 {
+  return Vec3 { x: x, y: y, z: z }
+}
+
+@intent "Add two 3D vectors component-wise"
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+  return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@intent "Subtract vector b from vector a"
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+  return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@intent "Scale a 3D vector by a scalar Float"
+pub fn vec3_scale(v: Vec3, s: Float) -> Vec3 {
+  return Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+@intent "Negate a 3D vector"
+pub fn vec3_neg(v: Vec3) -> Vec3 {
+  return Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+@intent "Compute the dot product of two 3D vectors"
+pub fn vec3_dot(a: Vec3, b: Vec3) -> Float {
+  return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@intent "Compute the cross product a x b of two 3D vectors"
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+  return Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  }
+}
+
+@intent "Compute the squared Euclidean length of a 3D vector"
+pub fn vec3_len_sq(v: Vec3) -> Float {
+  return vec3_dot(a: v, b: v)
+}
+
+@intent "Compute the Euclidean length of a 3D vector"
+pub fn vec3_len(v: Vec3) -> Float {
+  return sqrt_approx(vec3_len_sq(v))
+}
+
+@intent "Normalize a 3D vector to unit length, returning zero vector for degenerate inputs"
+pub fn vec3_normalize(v: Vec3) -> Vec3 {
+  let len_v = vec3_len(v)
+  if len_v <= 0.0000000001 {
+    return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  }
+  return Vec3 { x: v.x / len_v, y: v.y / len_v, z: v.z / len_v }
+}
+tests {
+  case "degenerate zero vector normalizes safely without NaN" {
+    let z = vec3_normalize(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    expect z.x == 0.0 and z.y == 0.0 and z.z == 0.0
+  }
+  property "any non-zero vector normalizes to unit length" (ix: Int where ix >= 1 and ix <= 50, iy: Int where iy >= -50 and iy <= 50, iz: Int where iz >= -50 and iz <= 50) {
+    let v = Vec3 { x: int_to_float(ix), y: int_to_float(iy), z: int_to_float(iz) }
+    let u = vec3_normalize(v)
+    expect abs_f(vec3_len(u) - 1.0) < 0.00001
+  }
+}
+
+@intent "Reflect an incident vector v across a unit surface normal n"
+pub fn vec3_reflect(v: Vec3, n: Vec3) -> Vec3 {
+  let factor = 2.0 * vec3_dot(a: v, b: n)
+  return vec3_sub(a: v, b: vec3_scale(v: n, s: factor))
+}
+tests {
+  property "reflection across Y-up normal preserves length and flips vertical component" (ix: Int where ix >= -40 and ix <= 40, iy: Int where iy >= -40 and iy <= -1, iz: Int where iz >= -40 and iz <= 40) {
+    let v = vec3_normalize(Vec3 { x: int_to_float(ix), y: int_to_float(iy), z: int_to_float(iz) })
+    let n = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let r = vec3_reflect(v: v, n: n)
+    expect abs_f(vec3_len(r) - 1.0) < 0.00001
+    expect abs_f(vec3_dot(a: v, b: n) + vec3_dot(a: r, b: n)) < 0.00001
+  }
+}
+
+@intent "Compute Snell's law refracted direction, returning None on total internal reflection"
+pub fn vec3_refract(uv: Vec3, n: Vec3, etai_over_etat: Float) -> Option<Vec3> {
+  let cos_theta = min_f(a: vec3_dot(a: vec3_neg(uv), b: n), b: 1.0)
+  let r_out_perp = vec3_scale(
+    v: vec3_add(a: uv, b: vec3_scale(v: n, s: cos_theta)),
+    s: etai_over_etat,
+  )
+  let perp_len_sq = vec3_len_sq(r_out_perp)
+  if perp_len_sq > 1.0 {
+    return None
+  }
+  let r_out_parallel = vec3_scale(v: n, s: -sqrt_approx(abs_f(1.0 - perp_len_sq)))
+  return Some(vec3_add(a: r_out_perp, b: r_out_parallel))
+}
+tests {
+  case "normal incidence passes straight through and steep internal angle triggers total internal reflection" {
+    let down = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let straight = vec3_refract(uv: down, n: up, etai_over_etat: 0.6666667)
+    expect match straight {
+      Some(d) => abs_f(d.x) < 0.0001 and abs_f(d.y + 1.0) < 0.0001 and abs_f(d.z) < 0.0001,
+      None => false,
+    }
+    let grazing = vec3_normalize(Vec3 { x: 0.95, y: -0.31, z: 0.0 })
+    let tir = vec3_refract(uv: grazing, n: up, etai_over_etat: 1.5)
+    expect Option.is_none(tir)
+  }
+}
+
+@intent "Compute Schlick's approximation for dielectric Fresnel reflectance"
+pub fn schlick_reflectance(cosine: Float, ref_idx: Float) -> Float {
+  let denom = 1.0 + ref_idx
+  if denom == 0.0 {
+    return 1.0
+  }
+  let r0_root = (1.0 - ref_idx) / denom
+  let r0 = r0_root * r0_root
+  let one_minus = clamp_f(v: 1.0 - cosine, lo: 0.0, hi: 1.0)
+  return r0 + (1.0 - r0) * pow_int(base: one_minus, exp: 5)
+}
+
+@intent "Evaluate point P(t) = origin + t * dir along a Ray"
+pub fn ray_at(ray: Ray, t: Float) -> Vec3 {
+  return vec3_add(a: ray.origin, b: vec3_scale(v: ray.dir, s: t))
+}
+
+@intent "Construct an RGB Color"
+pub fn rgb(r: Float, g: Float, b: Float) -> Color {
+  return Color { r: r, g: g, b: b }
+}
+
+@intent "Add two linear RGB colors"
+pub fn color_add(a: Color, b: Color) -> Color {
+  return Color { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+@intent "Modulate (multiply) two RGB colors channel-wise"
+pub fn color_mul(a: Color, b: Color) -> Color {
+  return Color { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b }
+}
+
+@intent "Scale an RGB color by a scalar intensity"
+pub fn color_scale(c: Color, s: Float) -> Color {
+  return Color { r: c.r * s, g: c.g * s, b: c.b * s }
+}
+
+@intent "Linearly interpolate between two RGB colors"
+pub fn color_lerp(a: Color, b: Color, t: Float) -> Color {
+  let k = clamp_f(v: t, lo: 0.0, hi: 1.0)
+  return color_add(a: color_scale(c: a, s: 1.0 - k), b: color_scale(c: b, s: k))
+}
+
+@intent "Convert degrees to radians"
+pub fn deg_to_rad(deg: Float) -> Float {
+  return deg * 0.017453292519943295
+}
+
+fn wrap_pi(x: Float) -> Float {
+  let two_pi = 6.283185307179586
+  let k = int_to_float(floor_int((x + 3.141592653589793) / two_pi))
+  return x - k * two_pi
+}
+
+@intent "Approximate sin(x) for any finite angle in radians via range reduction and 9th-order Taylor polynomial"
+pub fn sin_approx(rad: Float) -> Float {
+  let w = wrap_pi(rad)
+  let half_pi = 1.5707963267948966
+  let pi = 3.141592653589793
+  let x = if w > half_pi {
+    pi - w
+  } else if w < -half_pi {
+    -pi - w
+  } else {
+    w
+  }
+  let x2 = x * x
+  let x3 = x2 * x
+  let x5 = x3 * x2
+  let x7 = x5 * x2
+  let x9 = x7 * x2
+  let x11 = x9 * x2
+  return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0 - x11 / 39916800.0
+}
+
+@intent "Approximate cos(x) for any finite angle in radians via phase-shifted sin_approx"
+pub fn cos_approx(rad: Float) -> Float {
+  return sin_approx(rad + 1.5707963267948966)
+}
+tests {
+  case "sin_approx and cos_approx satisfy key angles and Pythagorean identity" {
+    expect abs_f(sin_approx(0.0)) < 0.000001
+    expect abs_f(cos_approx(0.0) - 1.0) < 0.000001
+    expect abs_f(sin_approx(deg_to_rad(90.0)) - 1.0) < 0.00001
+    expect abs_f(cos_approx(deg_to_rad(180.0)) + 1.0) < 0.00001
+    let a = deg_to_rad(37.0)
+    let s = sin_approx(a)
+    let c = cos_approx(a)
+    expect abs_f(s * s + c * c - 1.0) < 0.00001
+  }
+}
+
+@intent "Pack a gamma-corrected RGB Color into a little-endian RGBA u32 Int for zero-copy Canvas ImageData"
+pub fn color_to_rgba_u32(c: Color) -> Int {
+  let ri = float_to_byte(gamma_encode(c.r))
+  let gi = float_to_byte(gamma_encode(c.g))
+  let bi = float_to_byte(gamma_encode(c.b))
+  return ri + gi * 256 + bi * 65536 + 255 * 16777216
+}
+
+@intent "Encode a linear RGB Color into a gamma-corrected PPM triplet string `R G B`"
+pub fn color_to_ppm_triplet(c: Color) -> String {
+  let ri = float_to_byte(gamma_encode(c.r))
+  let gi = float_to_byte(gamma_encode(c.g))
+  let bi = float_to_byte(gamma_encode(c.b))
+  return Int.to_string(ri) + " " + Int.to_string(gi) + " " + Int.to_string(bi)
+}
+
+@intent "Map a linear RGB Color to a single perceptual-luminance ASCII character"
+pub fn color_to_ascii(c: Color) -> String {
+  let lum = 0.2126 * clamp_f(v: c.r, lo: 0.0, hi: 1.0)
+            + 0.7152 * clamp_f(v: c.g, lo: 0.0, hi: 1.0)
+            + 0.0722 * clamp_f(v: c.b, lo: 0.0, hi: 1.0)
+  let enc = gamma_encode(lum)
+  if enc < 0.1 {
+    return " "
+  }
+  if enc < 0.2 {
+    return "."
+  }
+  if enc < 0.3 {
+    return ":"
+  }
+  if enc < 0.4 {
+    return "-"
+  }
+  if enc < 0.5 {
+    return "="
+  }
+  if enc < 0.6 {
+    return "+"
+  }
+  if enc < 0.7 {
+    return "*"
+  }
+  if enc < 0.8 {
+    return "#"
+  }
+  if enc < 0.9 {
+    return "%"
+  }
+  return "@"
+}

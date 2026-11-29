@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tessera Wasm — 交互式 3D 光线追踪器</title>
+  <style>
+    :root {
+      --bg: #090d18;
+      --panel: #121a2e;
+      --border: #253356;
+      --text: #e8f0ff;
+      --muted: #8ea1c7;
+      --accent: #56b6ff;
+      --ok: #3de59d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at 75% 10%, #1a2748 0%, var(--bg) 58%);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      gap: 16px;
+    }
+    header {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      color: #061b2c;
+      background: var(--accent);
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+    .status-pill {
+      font-size: 12px;
+      color: var(--muted);
+      background: #101933;
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 999px;
+    }
+    .card {
+      width: 100%;
+      max-width: 960px;
+      background: rgba(18, 26, 46, 0.94);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.42);
+    }
+    .viewport-wrap {
+      position: relative;
+      background: #050810;
+      border: 1px solid #24345a;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      max-width: 800px;
+      aspect-ratio: 16 / 10;
+      cursor: grab;
+      image-rendering: auto;
+    }
+    canvas:active { cursor: grabbing; }
+    .hud-tag {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      background: rgba(8, 13, 26, 0.78);
+      border: 1px solid rgba(120, 165, 255, 0.28);
+      backdrop-filter: blur(4px);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12px;
+      color: #d6e6ff;
+      pointer-events: none;
+    }
+    .controls {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #0d1427;
+      border: 1px solid #202d50;
+      border-radius: 9px;
+      padding: 6px 11px;
+      font-size: 13px;
+    }
+    button {
+      background: #1b2847;
+      color: var(--text);
+      border: 1px solid #304574;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #263965; border-color: var(--accent); }
+    button.active { background: #1e466e; border-color: var(--accent); color: #cbe8ff; }
+    button.primary { background: var(--accent); color: #051828; border-color: var(--accent); }
+    .hint {
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Tessera 交互式光线追踪器 <span class="badge">--target wasm · 零拷贝 RGBA</span></h1>
+    <div id="wasmStatus" class="status-pill">正在加载 ray_tracer.wasm ...</div>
+  </header>
+
+  <section class="card">
+    <div class="viewport-wrap">
+      <canvas id="rtCanvas" width="480" height="300"></canvas>
+      <div id="hudTag" class="hud-tag">等待初始化...</div>
+    </div>
+
+    <div class="controls">
+      <div class="ctrl-group">
+        <label for="depthSlider">弹射深度:</label>
+        <input id="depthSlider" type="range" min="1" max="5" value="4" />
+        <strong id="depthVal">4</strong>
+      </div>
+      <div class="ctrl-group">
+        <label for="hdSelect">高清分辨率:</label>
+        <select id="hdSelect" style="background:#131f3b;color:#e8f0ff;border:1px solid #304574;border-radius:6px;padding:3px 6px;">
+          <option value="320x200">320 × 200 (快)</option>
+          <option value="480x300" selected>480 × 300 (推荐)</option>
+          <option value="640x400">640 × 400 (高清)</option>
+        </select>
+      </div>
+      <button id="btnSpin">自动旋转: 关 (Space)</button>
+      <button id="btnReset">重置视角 (R)</button>
+      <button id="btnExport" class="primary">导出 PNG</button>
+    </div>
+
+    <div class="hint">
+      <strong>鼠标交互</strong>：按住左键拖拽 360° 环绕旋转相机（拖动时自动切低分辨率实时预览，松手自动触发高清精渲染） · 滚轮缩放距离<br />
+      <strong>键盘交互</strong>：<code>W/A/S/D</code> 或 <code>方向键</code> 环绕旋转 · <code>+</code>/<code>-</code> 缩放 · <code>1–5</code> 切换光线递归深度 · <code>Space</code> 自动旋转 · <code>R</code> 重置
+    </div>
+  </section>
+
+  <script src="./dist/tessera_wasm_inline.js"></script>
+  <script>
+  (async function () {
+    const canvas = document.getElementById("rtCanvas");
+    const ctx = canvas.getContext("2d");
+    const wasmStatus = document.getElementById("wasmStatus");
+    const hudTag = document.getElementById("hudTag");
+    const depthSlider = document.getElementById("depthSlider");
+    const depthVal = document.getElementById("depthVal");
+    const hdSelect = document.getElementById("hdSelect");
+    const btnSpin = document.getElementById("btnSpin");
+    const btnReset = document.getElementById("btnReset");
+    const btnExport = document.getElementById("btnExport");
+
+    let api = null;
+    let yaw = 0.0;
+    let pitch = 13.0;
+    let distance = 5.0;
+    let hdDepth = 4;
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+    let spinning = false;
+    let hdTimer = null;
+
+    function getHdDims() {
+      const [w, h] = hdSelect.value.split("x").map(Number);
+      return { w, h };
+    }
+
+    function renderFrame(isDraft) {
+      if (!api) return;
+      const { w: hdW, h: hdH } = getHdDims();
+      const w = isDraft ? 144 : hdW;
+      const h = isDraft ? 90 : hdH;
+      const depth = isDraft ? Math.min(2, hdDepth) : hdDepth;
+
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      const t0 = performance.now();
+      const rgba = api.rt_tracer.render_orbit_rgba_rgba(yaw, pitch, distance, w, h, depth);
+      const ms = (performance.now() - t0).toFixed(1);
+
+      const imgData = new ImageData(rgba, w, h);
+      ctx.putImageData(imgData, 0, 0);
+
+      const mode = isDraft ? "PREVIEW" : "HD";
+      hudTag.textContent =
+        `[${mode}] ${w}×${h} · depth=${depth} · ${ms} ms · yaw=${yaw.toFixed(1)}° pitch=${pitch.toFixed(1)}° dist=${distance.toFixed(2)}`;
+    }
+
+    function scheduleHdRender(delayMs = 180) {
+      if (hdTimer) clearTimeout(hdTimer);
+      hdTimer = setTimeout(() => {
+        if (!dragging && !spinning) renderFrame(false);
+      }, delayMs);
+    }
+
+    function interactiveUpdate() {
+      renderFrame(true);
+      scheduleHdRender(180);
+    }
+
+    // Mouse orbit drag
+    canvas.addEventListener("mousedown", (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (hdTimer) clearTimeout(hdTimer);
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      yaw = (yaw - dx * 0.45) % 360;
+      pitch = Math.max(-4, Math.min(75, pitch + dy * 0.35));
+      renderFrame(true);
+    });
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      scheduleHdRender(80);
+    });
+
+    // Mouse wheel zoom
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      distance = Math.max(2.3, Math.min(11.0, distance + Math.sign(e.deltaY) * 0.35));
+      interactiveUpdate();
+    }, { passive: false });
+
+    // Keyboard controls
+    window.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) {
+        e.preventDefault();
+      }
+      if (k === "a" || k === "arrowleft") { yaw -= 8; interactiveUpdate(); }
+      else if (k === "d" || k === "arrowright") { yaw += 8; interactiveUpdate(); }
+      else if (k === "w" || k === "arrowup") { pitch = Math.min(75, pitch + 5); interactiveUpdate(); }
+      else if (k === "s" || k === "arrowdown") { pitch = Math.max(-4, pitch - 5); interactiveUpdate(); }
+      else if (k === "=" || k === "+") { distance = Math.max(2.3, distance - 0.35); interactiveUpdate(); }
+      else if (k === "-" || k === "_") { distance = Math.min(11.0, distance + 0.35); interactiveUpdate(); }
+      else if (k === "r") { resetCamera(); }
+      else if (e.code === "Space") { toggleSpin(); }
+      else if (k >= "1" && k <= "5") {
+        hdDepth = Number(k);
+        depthSlider.value = k;
+        depthVal.textContent = k;
+        renderFrame(false);
+      }
+    });
+
+    function resetCamera() {
+      yaw = 0.0;
+      pitch = 13.0;
+      distance = 5.0;
+      renderFrame(false);
+    }
+
+    function toggleSpin() {
+      spinning = !spinning;
+      btnSpin.textContent = `自动旋转: ${spinning ? "开" : "关"} (Space)`;
+      btnSpin.classList.toggle("active", spinning);
+      if (spinning) {
+        requestAnimationFrame(spinLoop);
+      } else {
+        renderFrame(false);
+      }
+    }
+
+    function spinLoop() {
+      if (!spinning) return;
+      yaw = (yaw + 3.0) % 360;
+      renderFrame(true);
+      setTimeout(() => requestAnimationFrame(spinLoop), 35);
+    }
+
+    depthSlider.addEventListener("input", () => {
+      hdDepth = Number(depthSlider.value);
+      depthVal.textContent = String(hdDepth);
+      scheduleHdRender(120);
+    });
+    hdSelect.addEventListener("change", () => renderFrame(false));
+    btnSpin.addEventListener("click", toggleSpin);
+    btnReset.addEventListener("click", resetCamera);
+    btnExport.addEventListener("click", () => {
+      renderFrame(false);
+      const a = document.createElement("a");
+      a.download = `tessera_ray_tracer_${canvas.width}x${canvas.height}.png`;
+      a.href = canvas.toDataURL("image/png");
+      a.click();
+    });
+
+    try {
+      api = await window.loadTesseraWasm();
+      wasmStatus.textContent = "Wasm 已就绪 · 零拷贝 RGBA 渲染管线已连接";
+      wasmStatus.style.color = "#3de59d";
+      renderFrame(false);
+    } catch (err) {
+      wasmStatus.textContent = `加载失败: ${err.message}`;
+      wasmStatus.style.color = "#ff637d";
+      console.error(err);
+    }
+  })();
+  </script>
+</body>
+</html>

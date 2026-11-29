@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod checker;
 pub mod codegen_rust;
+pub mod codegen_wasm;
 pub mod context;
 pub mod diagnostic;
 pub mod editor;

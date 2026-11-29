@@ -1,0 +1,338 @@
+module snake.model
+
+// Tessera v1.0 Snake Game — Pure Domain Types, Board Invariants, Geometry, and ASCII Renderer
+
+pub type PlayerId = newtype String where len(self) > 0
+
+pub type Point = record {
+  x: Int,
+  y: Int,
+}
+
+pub type Direction = enum {
+  Up,
+  Down,
+  Left,
+  Right,
+}
+
+pub type TurnInput = enum {
+  Keep,
+  Steer(dir: Direction),
+}
+
+pub type CrashReason = enum {
+  HitWall(pos: Point),
+  HitSelf(pos: Point),
+}
+
+pub type GameStatus = enum {
+  Running,
+  Won,
+  GameOver(reason: CrashReason),
+}
+
+pub type BoardConfig = record {
+  width: Int,
+  height: Int,
+  points_per_food: Int,
+} where width >= 4 and height >= 4 and points_per_food > 0
+
+pub type SnakeState = record {
+  config: BoardConfig,
+  body: List<Point>,
+  dir: Direction,
+  food: Option<Point>,
+  score: Int,
+  ticks: Int,
+  status: GameStatus,
+} where score >= 0 and ticks >= 0
+
+pub type StepOutcome = enum {
+  Moved(state: SnakeState),
+  AteFood(state: SnakeState, new_score: Int),
+  Won(state: SnakeState),
+  Crashed(state: SnakeState, reason: CrashReason),
+  AlreadyFinished(state: SnakeState),
+}
+
+pub type MatchSummary = record {
+  player: PlayerId,
+  final_score: Int,
+  previous_best: Int,
+  is_new_record: Bool,
+  ticks: Int,
+  final_length: Int,
+} where final_score >= 0 and previous_best >= 0 and ticks >= 0 and final_length >= 1
+
+pub type LeaderboardError = enum {
+  ReadFailed(reason: String),
+  WriteFailed(reason: String),
+}
+
+@intent "Construct a grid Point (x, y)"
+pub fn pt(x: Int, y: Int) -> Point {
+  return Point { x: x, y: y }
+}
+
+@intent "Check whether two Directions are exact 180-degree opposites"
+pub fn is_opposite(a: Direction, b: Direction) -> Bool {
+  return match a {
+    Direction.Up => match b {
+      Direction.Down => true,
+      _ => false,
+    },
+    Direction.Down => match b {
+      Direction.Up => true,
+      _ => false,
+    },
+    Direction.Left => match b {
+      Direction.Right => true,
+      _ => false,
+    },
+    Direction.Right => match b {
+      Direction.Left => true,
+      _ => false,
+    },
+  }
+}
+
+@intent "Resolve next heading while ignoring illegal 180-degree instant reversals"
+pub fn resolve_direction(current: Direction, input: TurnInput) -> Direction {
+  return match input {
+    TurnInput.Keep => current,
+    TurnInput.Steer(next_dir) => if is_opposite(a: current, b: next_dir) {
+      current
+    } else {
+      next_dir
+    },
+  }
+}
+tests {
+  case "opposite turns are ignored while perpendicular and same turns are accepted" {
+    expect resolve_direction(current: Direction.Right, input: TurnInput.Steer(Direction.Left)) == Direction.Right
+    expect resolve_direction(current: Direction.Up, input: TurnInput.Steer(Direction.Down)) == Direction.Up
+    expect resolve_direction(current: Direction.Right, input: TurnInput.Steer(Direction.Up)) == Direction.Up
+    expect resolve_direction(current: Direction.Left, input: TurnInput.Keep) == Direction.Left
+  }
+}
+
+@intent "Advance a grid Point by one cell in the given Direction"
+pub fn step_point(p: Point, dir: Direction) -> Point {
+  return match dir {
+    Direction.Up => Point { x: p.x, y: p.y - 1 },
+    Direction.Down => Point { x: p.x, y: p.y + 1 },
+    Direction.Left => Point { x: p.x - 1, y: p.y },
+    Direction.Right => Point { x: p.x + 1, y: p.y },
+  }
+}
+
+@intent "Compute the non-negative Manhattan distance between two grid Points"
+pub fn manhattan_distance(a: Point, b: Point) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  return Int.abs(a.x - b.x) + Int.abs(a.y - b.y)
+}
+tests {
+  property "stepping in any direction always changes Manhattan distance by exactly 1" (x: Int where x >= -200 and x <= 200, y: Int where y >= -200 and y <= 200) {
+    let origin = Point { x: x, y: y }
+    expect manhattan_distance(a: origin, b: step_point(p: origin, dir: Direction.Up)) == 1
+    expect manhattan_distance(a: origin, b: step_point(p: origin, dir: Direction.Down)) == 1
+    expect manhattan_distance(a: origin, b: step_point(p: origin, dir: Direction.Left)) == 1
+    expect manhattan_distance(a: origin, b: step_point(p: origin, dir: Direction.Right)) == 1
+  }
+}
+
+@intent "Check whether a Point lies strictly inside the board dimensions [0, width) x [0, height)"
+pub fn in_bounds(config: BoardConfig, p: Point) -> Bool {
+  return p.x >= 0 and p.x < config.width and p.y >= 0 and p.y < config.height
+}
+
+@intent "Convert a Direction into a canonical lowercase label"
+pub fn direction_name(dir: Direction) -> String {
+  return match dir {
+    Direction.Up => "up",
+    Direction.Down => "down",
+    Direction.Left => "left",
+    Direction.Right => "right",
+  }
+}
+
+@intent "Return the head Point of a snake body if non-empty"
+pub fn snake_head(body: List<Point>) -> Option<Point> {
+  return List.get(list: body, index: 0)
+}
+
+@intent "Return all Points of the snake body except the tail tip (which vacates on a non-eating move)"
+pub fn body_without_tail(body: List<Point>) -> List<Point> {
+  let n = List.len(body)
+  if n <= 1 {
+    return []
+  }
+  return List.slice(list: body, start: 0, end: n - 1)
+}
+
+@intent "Check whether a list of Points contains any duplicate coordinates"
+pub fn has_duplicate_points(pts: List<Point>) -> Bool {
+  let n = List.len(pts)
+  let indices = List.range(start: 0, end: n)
+  return List.any(
+    items: indices,
+    pred: fn(i: Int) => match List.get(list: pts, index: i) {
+      None => false,
+      Some(p) => List.contains(list: List.slice(list: pts, start: i + 1, end: n), item: p),
+    },
+  )
+}
+
+@intent "Verify all structural invariants of a SnakeState: non-empty in-bounds non-overlapping body, valid food placement"
+pub fn state_invariants_hold(state: SnakeState) -> Bool {
+  if List.is_empty(state.body) {
+    return false
+  }
+  let all_inside = List.all(
+    items: state.body,
+    pred: fn(p: Point) => in_bounds(config: state.config, p: p),
+  )
+  if not all_inside {
+    return false
+  }
+  if has_duplicate_points(state.body) {
+    return false
+  }
+  let food_ok = match state.food {
+    None => true,
+    Some(f) => in_bounds(config: state.config, p: f) and (not List.contains(list: state.body, item: f)),
+  }
+  return food_ok
+}
+
+@intent "Enumerate every grid Point on the board in row-major order"
+pub fn all_board_points(config: BoardConfig) -> List<Point> {
+  return List.fold(
+    items: List.range(start: 0, end: config.height),
+    init: [],
+    f: fn(acc: List<Point>, y: Int) => List.concat(
+      a: acc,
+      b: List.map(
+        items: List.range(start: 0, end: config.width),
+        f: fn(x: Int) => Point { x: x, y: y },
+      ),
+    ),
+  )
+}
+
+@intent "Return all unoccupied board Points not currently covered by occupied"
+pub fn free_cells(config: BoardConfig, occupied: List<Point>) -> List<Point> {
+  return List.filter(
+    items: all_board_points(config),
+    pred: fn(p: Point) => not List.contains(list: occupied, item: p),
+  )
+}
+tests {
+  property "free_cells plus unique occupied cells always partition width * height" (w: Int where w >= 4 and w <= 10, h: Int where h >= 4 and h <= 10) {
+    let cfg = BoardConfig { width: w, height: h, points_per_food: 10 }
+    let snake = [Point { x: 2, y: 1 }, Point { x: 1, y: 1 }, Point { x: 0, y: 1 }]
+    let free = free_cells(config: cfg, occupied: snake)
+    expect List.len(free) + List.len(snake) == w * h
+    expect List.all(items: free, pred: fn(p: Point) => not List.contains(list: snake, item: p))
+  }
+}
+
+@intent "Create a valid initial 3-segment horizontal SnakeState centered on the board"
+pub fn new_game(config: BoardConfig, initial_food: Point) -> SnakeState {
+  let mid_y = config.height / 2
+  let head_x = config.width / 2
+  let body = [
+    Point { x: head_x, y: mid_y },
+    Point { x: head_x - 1, y: mid_y },
+    Point { x: head_x - 2, y: mid_y },
+  ]
+  let safe_food = if in_bounds(config: config, p: initial_food) and (not List.contains(list: body, item: initial_food)) {
+    Some(initial_food)
+  } else {
+    List.get(list: free_cells(config: config, occupied: body), index: 0)
+  }
+  return SnakeState {
+    config: config,
+    body: body,
+    dir: Direction.Right,
+    food: safe_food,
+    score: 0,
+    ticks: 0,
+    status: GameStatus.Running,
+  }
+}
+tests {
+  case "new_game creates a centered 3-cell snake satisfying all board invariants" {
+    let cfg = BoardConfig { width: 10, height: 8, points_per_food: 10 }
+    let s = new_game(config: cfg, initial_food: Point { x: 8, y: 4 })
+    expect List.len(s.body) == 3
+    expect state_invariants_hold(s)
+    expect s.food == Some(Point { x: 8, y: 4 })
+    expect s.status == GameStatus.Running
+  }
+
+  case "new_game relocates invalid initial_food overlapping the snake body" {
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 10 }
+    let s = new_game(config: cfg, initial_food: Point { x: 4, y: 3 })
+    expect state_invariants_hold(s)
+    expect s.food != Some(Point { x: 4, y: 3 })
+  }
+}
+
+fn cell_glyph(state: SnakeState, p: Point) -> String {
+  let is_head = match snake_head(state.body) {
+    Some(h) => h == p,
+    None => false,
+  }
+  if is_head {
+    return "@"
+  }
+  if List.contains(list: state.body, item: p) {
+    return "o"
+  }
+  let is_food = match state.food {
+    Some(f) => f == p,
+    None => false,
+  }
+  if is_food {
+    return "*"
+  }
+  return "."
+}
+
+@intent "Render the current SnakeState as a bordered ASCII board string (@ head, o body, * food)"
+pub fn render_board_ascii(state: SnakeState) -> String {
+  let dashes = List.join(
+    items: List.map(items: List.range(start: 0, end: state.config.width), f: fn(_x: Int) => "-"),
+    sep: "",
+  )
+  let border = "+" + dashes + "+"
+  let rows = List.map(
+    items: List.range(start: 0, end: state.config.height),
+    f: fn(y: Int) => {
+      let cells = List.map(
+        items: List.range(start: 0, end: state.config.width),
+        f: fn(x: Int) => cell_glyph(state: state, p: Point { x: x, y: y }),
+      )
+      "|" + List.join(items: cells, sep: "") + "|"
+    },
+  )
+  let all_lines = List.concat(a: List.concat(a: [border], b: rows), b: [border])
+  return List.join(items: all_lines, sep: "\n")
+}
+tests {
+  case "render_board_ascii outputs bordered grid containing head, body, and food glyphs" {
+    let cfg = BoardConfig { width: 6, height: 4, points_per_food: 10 }
+    let s = new_game(config: cfg, initial_food: Point { x: 5, y: 2 })
+    let ascii = render_board_ascii(s)
+    let lines = String.split(text: ascii, sep: "\n")
+    expect List.len(lines) == 6
+    expect String.contains(text: ascii, sub: "@")
+    expect String.contains(text: ascii, sub: "o")
+    expect String.contains(text: ascii, sub: "*")
+  }
+}

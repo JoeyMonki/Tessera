@@ -1,0 +1,564 @@
+module snake.engine
+
+import snake.model.{
+  BoardConfig,
+  CrashReason,
+  Direction,
+  GameStatus,
+  LeaderboardError,
+  MatchSummary,
+  PlayerId,
+  Point,
+  SnakeState,
+  StepOutcome,
+  TurnInput,
+  body_without_tail,
+  free_cells,
+  in_bounds,
+  is_opposite,
+  manhattan_distance,
+  new_game,
+  resolve_direction,
+  snake_head,
+  state_invariants_hold,
+  step_point,
+}
+
+// Tessera v1.0 Snake Game — Effectful State-Machine Engine, Contracts, Smart Autopilot, and Leaderboard Persistence
+
+pub effect Rng {
+  next_index(bound: Int) -> Int
+}
+
+pub effect SoundFx {
+  play_eat() -> Unit
+  play_crash() -> Unit
+  play_win() -> Unit
+}
+
+pub effect HighScoreStore {
+  get_best() -> Result<Int, String>
+  save_best(player: PlayerId, score: Int) -> Result<Unit, String>
+}
+
+@intent "Pick a valid unoccupied food Point from non-empty free cells using Rng.next_index with statically proven modulo"
+pub fn pick_food_from_free(free: List<Point>) -> Option<Point>
+  uses [Rng.next_index]
+{
+  let n = List.len(free)
+  if n <= 0 {
+    return None
+  }
+  let raw = Rng.next_index(n)
+  let idx = Int.abs(raw) % n
+  return List.get(list: free, index: idx)
+}
+
+@intent "Advance the Snake game by one tick: enforces 180-degree guard, tail-chasing legality, collision detection, food spawning, and exact sound/RNG effect contracts"
+pub fn step_game(state: SnakeState, input: TurnInput) -> StepOutcome
+  uses [Rng.next_index, SoundFx.play_eat, SoundFx.play_crash, SoundFx.play_win]
+  ensures(out) {
+    match out {
+      StepOutcome.Moved(s) => state_invariants_hold(s)
+                              and s.ticks == state.ticks + 1
+                              and List.len(s.body) == List.len(state.body)
+                              and not called(Rng.next_index)
+                              and not called(SoundFx.play_eat)
+                              and not called(SoundFx.play_crash)
+                              and not called(SoundFx.play_win),
+      StepOutcome.AteFood(s, new_score) => state_invariants_hold(s)
+                                           and new_score == state.score + state.config.points_per_food
+                                           and List.len(s.body) == List.len(state.body) + 1
+                                           and called(SoundFx.play_eat)
+                                           and called(Rng.next_index)
+                                           and not called(SoundFx.play_crash),
+      StepOutcome.Won(s) => state_invariants_hold(s)
+                            and s.status == GameStatus.Won
+                            and Option.is_none(s.food)
+                            and called(SoundFx.play_win)
+                            and not called(Rng.next_index)
+                            and not called(SoundFx.play_crash),
+      StepOutcome.Crashed(_, _) => called(SoundFx.play_crash)
+                                   and not called(SoundFx.play_eat)
+                                   and not called(Rng.next_index),
+      StepOutcome.AlreadyFinished(_) => not called(Rng.next_index)
+                                        and not called(SoundFx.play_eat)
+                                        and not called(SoundFx.play_crash)
+                                        and not called(SoundFx.play_win),
+    }
+  }
+{
+  if state.status != GameStatus.Running {
+    return StepOutcome.AlreadyFinished(state)
+  }
+
+  let head = match snake_head(state.body) {
+    Some(h) => h,
+    None => return StepOutcome.AlreadyFinished(state),
+  }
+
+  let next_dir = resolve_direction(current: state.dir, input: input)
+  let next_head = step_point(p: head, dir: next_dir)
+  let next_ticks = state.ticks + 1
+
+  if not in_bounds(config: state.config, p: next_head) {
+    SoundFx.play_crash()
+    let reason = CrashReason.HitWall(next_head)
+    let dead = state with {
+      dir: next_dir,
+      ticks: next_ticks,
+      status: GameStatus.GameOver(reason),
+    }
+    return StepOutcome.Crashed(state: dead, reason: reason)
+  }
+
+  let ate_food = match state.food {
+    Some(f) => f == next_head,
+    None => false,
+  }
+
+  // On a non-eating move, the tail tip vacates simultaneously so tail-chasing is legal!
+  let body_for_collision = if ate_food {
+    state.body
+  } else {
+    body_without_tail(state.body)
+  }
+
+  if List.contains(list: body_for_collision, item: next_head) {
+    SoundFx.play_crash()
+    let reason = CrashReason.HitSelf(next_head)
+    let dead = state with {
+      dir: next_dir,
+      ticks: next_ticks,
+      status: GameStatus.GameOver(reason),
+    }
+    return StepOutcome.Crashed(state: dead, reason: reason)
+  }
+
+  if ate_food {
+    let grown_body = List.concat(a: [next_head], b: state.body)
+    let next_score = state.score + state.config.points_per_food
+    let free = free_cells(config: state.config, occupied: grown_body)
+    if List.is_empty(free) {
+      SoundFx.play_win()
+      let won_state = state with {
+        body: grown_body,
+        dir: next_dir,
+        food: None,
+        score: next_score,
+        ticks: next_ticks,
+        status: GameStatus.Won,
+      }
+      return StepOutcome.Won(won_state)
+    }
+
+    SoundFx.play_eat()
+    let next_food = pick_food_from_free(free)
+    let ate_state = state with {
+      body: grown_body,
+      dir: next_dir,
+      food: next_food,
+      score: next_score,
+      ticks: next_ticks,
+    }
+    return StepOutcome.AteFood(state: ate_state, new_score: next_score)
+  }
+
+  let moved_body = List.concat(a: [next_head], b: body_without_tail(state.body))
+  let moved_state = state with {
+    body: moved_body,
+    dir: next_dir,
+    ticks: next_ticks,
+  }
+  return StepOutcome.Moved(moved_state)
+}
+tests {
+  case "normal move advances head, drops tail, and invokes zero effects" {
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 10 }
+    let s0 = new_game(config: cfg, initial_food: Point { x: 7, y: 5 })
+    let out = step_game(state: s0, input: TurnInput.Keep)
+    expect match out {
+      StepOutcome.Moved(s1) => snake_head(s1.body) == Some(Point { x: 5, y: 3 })
+                               and List.len(s1.body) == 3
+                               and s1.ticks == 1,
+      _ => false,
+    }
+    expect_not_called(Rng.next_index)
+    expect_not_called(SoundFx.play_eat)
+    expect_not_called(SoundFx.play_crash)
+    expect_not_called(SoundFx.play_win)
+  }
+
+  case "180-degree reversal input is safely ignored instead of colliding with neck" {
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 10 }
+    let s0 = new_game(config: cfg, initial_food: Point { x: 0, y: 0 })
+    let out = step_game(state: s0, input: TurnInput.Steer(Direction.Left))
+    expect match out {
+      StepOutcome.Moved(s1) => s1.dir == Direction.Right
+                               and snake_head(s1.body) == Some(Point { x: 5, y: 3 }),
+      _ => false,
+    }
+  }
+
+  case "tail-chasing into the vacating tail tip is legal and does not self-collide" {
+    let cfg = BoardConfig { width: 6, height: 6, points_per_food: 10 }
+    // 2x2 clockwise loop: head=(2,2) moving Left into tail=(1,2)
+    let loop_state = SnakeState {
+      config: cfg,
+      body: [
+        Point { x: 2, y: 2 },
+        Point { x: 2, y: 1 },
+        Point { x: 1, y: 1 },
+        Point { x: 1, y: 2 },
+      ],
+      dir: Direction.Down,
+      food: Some(Point { x: 5, y: 5 }),
+      score: 10,
+      ticks: 5,
+      status: GameStatus.Running,
+    }
+    let out = step_game(state: loop_state, input: TurnInput.Steer(Direction.Left))
+    expect match out {
+      StepOutcome.Moved(s1) => snake_head(s1.body) == Some(Point { x: 1, y: 2 })
+                               and List.len(s1.body) == 4
+                               and state_invariants_hold(s1),
+      _ => false,
+    }
+    expect_not_called(SoundFx.play_crash)
+  }
+
+  case "eating food grows snake, scores points, plays eat sound, and spawns food outside body" {
+    mock SoundFx.play_eat => ()
+    mock Rng.next_index => 0
+
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 25 }
+    let s0 = new_game(config: cfg, initial_food: Point { x: 5, y: 3 })
+    let out = step_game(state: s0, input: TurnInput.Keep)
+    expect match out {
+      StepOutcome.AteFood(s1, new_score) => new_score == 25
+                                            and List.len(s1.body) == 4
+                                            and Option.is_some(s1.food)
+                                            and state_invariants_hold(s1),
+      _ => false,
+    }
+    expect_called(SoundFx.play_eat, times: 1)
+    expect_called(Rng.next_index, times: 1)
+    expect_not_called(SoundFx.play_crash)
+  }
+
+  case "wall crash and self collision play crash sound only and freeze subsequent steps" {
+    mock SoundFx.play_crash => ()
+
+    let cfg = BoardConfig { width: 4, height: 4, points_per_food: 10 }
+    let at_edge = SnakeState {
+      config: cfg,
+      body: [Point { x: 3, y: 1 }, Point { x: 2, y: 1 }, Point { x: 1, y: 1 }],
+      dir: Direction.Right,
+      food: Some(Point { x: 0, y: 0 }),
+      score: 0,
+      ticks: 2,
+      status: GameStatus.Running,
+    }
+    let crash_out = step_game(state: at_edge, input: TurnInput.Keep)
+    expect match crash_out {
+      StepOutcome.Crashed(_, CrashReason.HitWall(p)) => p == Point { x: 4, y: 1 },
+      _ => false,
+    }
+    let dead_state = outcome_state(crash_out)
+    expect_called(SoundFx.play_crash, times: 1)
+    expect_not_called(Rng.next_index)
+
+    // Stepping an already-finished game must be a pure no-op
+    let noop = step_game(state: dead_state, input: TurnInput.Steer(Direction.Down))
+    expect match noop {
+      StepOutcome.AlreadyFinished(s) => s == dead_state,
+      _ => false,
+    }
+    expect_called(SoundFx.play_crash, times: 1)
+  }
+
+  case "biting own non-tail body segment triggers HitSelf crash" {
+    mock SoundFx.play_crash => ()
+
+    let cfg = BoardConfig { width: 6, height: 6, points_per_food: 10 }
+    // 5-segment snake curling into its own torso at (2, 1)
+    let curl = SnakeState {
+      config: cfg,
+      body: [
+        Point { x: 2, y: 2 },
+        Point { x: 3, y: 2 },
+        Point { x: 3, y: 1 },
+        Point { x: 2, y: 1 },
+        Point { x: 1, y: 1 },
+      ],
+      dir: Direction.Left,
+      food: Some(Point { x: 5, y: 5 }),
+      score: 20,
+      ticks: 10,
+      status: GameStatus.Running,
+    }
+    let out = step_game(state: curl, input: TurnInput.Steer(Direction.Up))
+    expect match out {
+      StepOutcome.Crashed(_, CrashReason.HitSelf(p)) => p == Point { x: 2, y: 1 },
+      _ => false,
+    }
+    expect_called(SoundFx.play_crash, times: 1)
+    expect_not_called(SoundFx.play_eat)
+    expect_not_called(Rng.next_index)
+  }
+
+  case "filling the final empty cell triggers Win without calling Rng.next_index" {
+    mock SoundFx.play_win => ()
+
+    let cfg = BoardConfig { width: 4, height: 4, points_per_food: 10 }
+    // 15 occupied cells on a 4x4 board; only (0,0) is free and holds the final food!
+    let almost_full = SnakeState {
+      config: cfg,
+      body: [
+        Point { x: 1, y: 0 }, Point { x: 2, y: 0 }, Point { x: 3, y: 0 },
+        Point { x: 3, y: 1 }, Point { x: 2, y: 1 }, Point { x: 1, y: 1 }, Point { x: 0, y: 1 },
+        Point { x: 0, y: 2 }, Point { x: 1, y: 2 }, Point { x: 2, y: 2 }, Point { x: 3, y: 2 },
+        Point { x: 3, y: 3 }, Point { x: 2, y: 3 }, Point { x: 1, y: 3 }, Point { x: 0, y: 3 },
+      ],
+      dir: Direction.Left,
+      food: Some(Point { x: 0, y: 0 }),
+      score: 120,
+      ticks: 50,
+      status: GameStatus.Running,
+    }
+    let out = step_game(state: almost_full, input: TurnInput.Keep)
+    expect match out {
+      StepOutcome.Won(s) => s.status == GameStatus.Won
+                            and s.score == 130
+                            and List.len(s.body) == 16
+                            and Option.is_none(s.food),
+      _ => false,
+    }
+    expect_called(SoundFx.play_win, times: 1)
+    expect_not_called(Rng.next_index)
+    expect_not_called(SoundFx.play_crash)
+  }
+}
+
+@intent "Extract the resulting SnakeState from any StepOutcome"
+pub fn outcome_state(out: StepOutcome) -> SnakeState {
+  return match out {
+    StepOutcome.Moved(s) => s,
+    StepOutcome.AteFood(s, _) => s,
+    StepOutcome.Won(s) => s,
+    StepOutcome.Crashed(s, _) => s,
+    StepOutcome.AlreadyFinished(s) => s,
+  }
+}
+
+fn count_open_neighbors(config: BoardConfig, occupied: List<Point>, p: Point) -> Int {
+  let dirs = [Direction.Up, Direction.Down, Direction.Left, Direction.Right]
+  let open = List.filter(
+    items: dirs,
+    pred: fn(d: Direction) => {
+      let nb = step_point(p: p, dir: d)
+      in_bounds(config: config, p: nb) and (not List.contains(list: occupied, item: nb))
+    },
+  )
+  return List.len(open)
+}
+
+fn is_safe_direction(state: SnakeState, candidate: Direction) -> Bool {
+  if is_opposite(a: state.dir, b: candidate) {
+    return false
+  }
+  let head = match snake_head(state.body) {
+    Some(h) => h,
+    None => return false,
+  }
+  let next_head = step_point(p: head, dir: candidate)
+  if not in_bounds(config: state.config, p: next_head) {
+    return false
+  }
+  let ate = match state.food {
+    Some(f) => f == next_head,
+    None => false,
+  }
+  let body_check = if ate { state.body } else { body_without_tail(state.body) }
+  return not List.contains(list: body_check, item: next_head)
+}
+
+fn score_move(state: SnakeState, candidate: Direction, open_weight: Int) -> Int {
+  let head = match snake_head(state.body) {
+    Some(h) => h,
+    None => return 999999,
+  }
+  let next_head = step_point(p: head, dir: candidate)
+  let food_dist = match state.food {
+    Some(f) => manhattan_distance(a: next_head, b: f),
+    None => 0,
+  }
+  let future_body = List.concat(a: [next_head], b: body_without_tail(state.body))
+  let freedom = count_open_neighbors(config: state.config, occupied: future_body, p: next_head)
+  return food_dist * 10 - freedom * open_weight
+}
+
+@intent "Pure autonomous Snake steering heuristic choosing a safe move minimizing food distance and maximizing open neighbors"
+pub fn choose_autopilot_move(state: SnakeState, open_weight: Int) -> TurnInput {
+  let candidates = [Direction.Up, Direction.Down, Direction.Left, Direction.Right]
+  let safe = List.filter(
+    items: candidates,
+    pred: fn(d: Direction) => is_safe_direction(state: state, candidate: d),
+  )
+  let best = List.fold(
+    items: safe,
+    init: None,
+    f: fn(acc: Option<Direction>, d: Direction) => match acc {
+      None => Some(d),
+      Some(prev) => if score_move(state: state, candidate: d, open_weight: open_weight) < score_move(state: state, candidate: prev, open_weight: open_weight) {
+        Some(d)
+      } else {
+        Some(prev)
+      },
+    },
+  )
+  return match best {
+    Some(d) => if d == state.dir { TurnInput.Keep } else { TurnInput.Steer(d) },
+    None => TurnInput.Keep,
+  }
+}
+
+@intent "Execute a scripted list of TurnInputs from an initial SnakeState"
+pub fn run_scripted_moves(initial: SnakeState, inputs: List<TurnInput>) -> SnakeState
+  uses [Rng.next_index, SoundFx.play_eat, SoundFx.play_crash, SoundFx.play_win]
+{
+  return run_scripted_rec(state: initial, inputs: inputs, idx: 0)
+}
+
+fn run_scripted_rec(state: SnakeState, inputs: List<TurnInput>, idx: Int) -> SnakeState
+  uses [Rng.next_index, SoundFx.play_eat, SoundFx.play_crash, SoundFx.play_win]
+{
+  if state.status != GameStatus.Running {
+    return state
+  }
+  return match List.get(list: inputs, index: idx) {
+    None => state,
+    Some(inp) => {
+      let next = outcome_state(step_game(state: state, input: inp))
+      run_scripted_rec(state: next, inputs: inputs, idx: idx + 1)
+    },
+  }
+}
+
+@intent "Simulate an autonomous Snake autopilot for up to max_ticks ticks"
+pub fn run_autopilot(
+  initial: SnakeState,
+  max_ticks: Int where max_ticks >= 0,
+  open_weight: Int,
+) -> SnakeState
+  uses [Rng.next_index, SoundFx.play_eat, SoundFx.play_crash, SoundFx.play_win]
+{
+  if max_ticks <= 0 or initial.status != GameStatus.Running {
+    return initial
+  }
+  let input = choose_autopilot_move(state: initial, open_weight: open_weight)
+  let next = outcome_state(step_game(state: initial, input: input))
+  return run_autopilot(initial: next, max_ticks: max_ticks - 1, open_weight: open_weight)
+}
+tests {
+  case "autopilot navigates to multiple foods, grows, and preserves every state invariant" {
+    mock Rng.next_index(bound) => if bound > 1 { bound / 2 } else { 0 }
+    mock SoundFx.play_eat => ()
+    mock SoundFx.play_crash => ()
+    mock SoundFx.play_win => ()
+
+    let cfg = BoardConfig { width: 10, height: 8, points_per_food: 10 }
+    let s0 = new_game(config: cfg, initial_food: Point { x: 8, y: 4 })
+    let final_s = run_autopilot(initial: s0, max_ticks: 30, open_weight: 4)
+    expect final_s.score >= 20
+    expect List.len(final_s.body) >= 5
+    expect state_invariants_hold(final_s)
+  }
+}
+
+@intent "Persist a new high score only when it strictly exceeds the stored best; never write on ties, lower scores, or read errors"
+pub fn commit_high_score(
+  player: PlayerId,
+  final_state: SnakeState,
+) -> Result<MatchSummary, LeaderboardError>
+  uses [HighScoreStore.get_best, HighScoreStore.save_best]
+  ensures(res) {
+    match res {
+      Ok(summary) => if summary.is_new_record {
+        summary.final_score > summary.previous_best and called(HighScoreStore.save_best)
+      } else {
+        summary.final_score <= summary.previous_best and not called(HighScoreStore.save_best)
+      },
+      Err(err) => match err {
+        LeaderboardError.ReadFailed(_) => not called(HighScoreStore.save_best),
+        LeaderboardError.WriteFailed(_) => called(HighScoreStore.save_best),
+      },
+    }
+  }
+{
+  let best = match HighScoreStore.get_best() {
+    Ok(v) => if v >= 0 { v } else { 0 },
+    Err(reason) => return Err(LeaderboardError.ReadFailed(reason)),
+  }
+
+  let final_len = max(a: 1, b: List.len(final_state.body))
+  if final_state.score <= best {
+    return Ok(MatchSummary {
+      player: player,
+      final_score: final_state.score,
+      previous_best: best,
+      is_new_record: false,
+      ticks: final_state.ticks,
+      final_length: final_len,
+    })
+  }
+
+  match HighScoreStore.save_best(player: player, score: final_state.score) {
+    Ok(_) => (),
+    Err(reason) => return Err(LeaderboardError.WriteFailed(reason)),
+  }
+
+  return Ok(MatchSummary {
+    player: player,
+    final_score: final_state.score,
+    previous_best: best,
+    is_new_record: true,
+    ticks: final_state.ticks,
+    final_length: final_len,
+  })
+}
+tests {
+  case "new record persists to HighScoreStore once" {
+    mock HighScoreStore.get_best => Ok(40)
+    mock HighScoreStore.save_best => Ok(())
+
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 10 }
+    let s = new_game(config: cfg, initial_food: Point { x: 1, y: 1 }) with { score: 90, ticks: 25 }
+    let res = commit_high_score(player: PlayerId("alice"), final_state: s)
+    expect res == Ok(MatchSummary {
+      player: PlayerId("alice"),
+      final_score: 90,
+      previous_best: 40,
+      is_new_record: true,
+      ticks: 25,
+      final_length: 3,
+    })
+    expect_called(HighScoreStore.save_best, times: 1)
+  }
+
+  case "non-record score and store read failure never invoke save_best" {
+    mock HighScoreStore.get_best => Ok(100)
+    mock HighScoreStore.save_best => Ok(())
+
+    let cfg = BoardConfig { width: 8, height: 6, points_per_food: 10 }
+    let s = new_game(config: cfg, initial_food: Point { x: 1, y: 1 }) with { score: 100, ticks: 12 }
+    let tie = commit_high_score(player: PlayerId("bob"), final_state: s)
+    expect Result.is_ok(tie)
+    expect_not_called(HighScoreStore.save_best)
+
+    mock HighScoreStore.get_best => Err("db_offline")
+    let failed = commit_high_score(player: PlayerId("bob"), final_state: s with { score: 250 })
+    expect failed == Err(LeaderboardError.ReadFailed("db_offline"))
+    expect_not_called(HighScoreStore.save_best)
+  }
+}
