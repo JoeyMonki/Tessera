@@ -1,0 +1,135 @@
+module bench.nbody_float
+
+// Benchmark 43 (CLBG n-body & Numerical Float Torture):
+// Stress-tests Float arithmetic (ensuring Float division `/` is never truncated by Math.trunc in TS codegen),
+// unary negation `-x`, float comparison, Newton-Raphson square root recursion, and immutable record `with` integration
+
+pub type Body = record {
+  x: Float,
+  y: Float,
+  vx: Float,
+  vy: Float,
+  mass: Float,
+}
+
+pub type TwoBody = record {
+  a: Body,
+  b: Body,
+}
+
+fn abs_f(x: Float) -> Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+fn sqrt_iter(x: Float, guess: Float, steps: Int) -> Float {
+  if steps <= 0 {
+    return guess
+  }
+  if guess <= 0.0 {
+    return 0.0
+  }
+  let next = (guess + x / guess) / 2.0
+  if abs_f(next - guess) < 0.0000000001 {
+    return next
+  }
+  return sqrt_iter(x: x, guess: next, steps: steps - 1)
+}
+
+@intent "Compute the square root of a non-negative float via Newton-Raphson iteration (stress-testing float division, unary negation, and convergence)"
+pub fn sqrt_approx(x: Float) -> Float {
+  if x <= 0.0 {
+    return 0.0
+  }
+  let init = if x >= 1.0 { x / 2.0 } else { 1.0 }
+  return sqrt_iter(x: x, guess: init, steps: 40)
+}
+
+@intent "Compute total mechanical energy (kinetic + gravitational potential) of a two-body system"
+pub fn system_energy(sys: TwoBody) -> Float {
+  let a = sys.a
+  let b = sys.b
+  let ke_a = 0.5 * a.mass * (a.vx * a.vx + a.vy * a.vy)
+  let ke_b = 0.5 * b.mass * (b.vx * b.vx + b.vy * b.vy)
+  let dx = a.x - b.x
+  let dy = a.y - b.y
+  let dist = sqrt_approx(dx * dx + dy * dy)
+  if dist <= 0.0 {
+    return ke_a + ke_b
+  }
+  let pe = -(a.mass * b.mass) / dist
+  return ke_a + ke_b + pe
+}
+
+@intent "Advance a two-body orbital system by one symplectic Euler step"
+pub fn advance_step(sys: TwoBody, dt: Float) -> TwoBody {
+  let a = sys.a
+  let b = sys.b
+  let dx = a.x - b.x
+  let dy = a.y - b.y
+  let dist_sq = dx * dx + dy * dy
+  let dist = sqrt_approx(dist_sq)
+  let denom = dist_sq * dist
+  if denom <= 0.0 {
+    return sys
+  }
+  let mag = dt / denom
+
+  let next_a_vx = a.vx - dx * b.mass * mag
+  let next_a_vy = a.vy - dy * b.mass * mag
+  let next_b_vx = b.vx + dx * a.mass * mag
+  let next_b_vy = b.vy + dy * a.mass * mag
+
+  let next_a = a with {
+    vx: next_a_vx,
+    vy: next_a_vy,
+    x: a.x + dt * next_a_vx,
+    y: a.y + dt * next_a_vy,
+  }
+  let next_b = b with {
+    vx: next_b_vx,
+    vy: next_b_vy,
+    x: b.x + dt * next_b_vx,
+    y: b.y + dt * next_b_vy,
+  }
+  return TwoBody { a: next_a, b: next_b }
+}
+
+fn advance_n(sys: TwoBody, dt: Float, steps: Int) -> TwoBody {
+  if steps <= 0 {
+    return sys
+  }
+  return advance_n(sys: advance_step(sys: sys, dt: dt), dt: dt, steps: steps - 1)
+}
+
+@intent "Simulate 20 steps of a circular orbit and return absolute energy drift (must remain tiny)"
+pub fn simulate_energy_drift() -> Float {
+  let sun = Body { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, mass: 1.0 }
+  let planet = Body { x: 1.0, y: 0.0, vx: 0.0, vy: 1.0, mass: 0.001 }
+  let s0 = TwoBody { a: sun, b: planet }
+  let e0 = system_energy(s0)
+  let s1 = advance_n(sys: s0, dt: 0.01, steps: 20)
+  let e1 = system_energy(s1)
+  return abs_f(e1 - e0)
+}
+
+@intent "Verify basic float division and unary negation semantics (regression check against accidental Math.trunc truncation)"
+pub fn float_div_check() -> Float {
+  let half = 1.0 / 2.0
+  let neg_quarter = -(1.0 / 4.0)
+  let ratio = (3.0 / 4.0) / 0.5
+  return half + neg_quarter + ratio
+}
+tests {
+  case "float division, unary negation, and Newton-Raphson sqrt precision" {
+    // 0.5 + (-0.25) + 1.5 = 1.75
+    expect abs_f(float_div_check() - 1.75) < 0.000001
+    expect abs_f(sqrt_approx(2.0) - 1.41421356237) < 0.000001
+    expect abs_f(sqrt_approx(0.25) - 0.5) < 0.000001
+  }
+  case "two-body gravitational simulation approximately conserves energy" {
+    expect simulate_energy_drift() < 0.0001
+  }
+}

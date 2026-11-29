@@ -1,0 +1,14 @@
+module demo.undeclared_effect
+
+// Negative Example 3: A function declared pure secretly invokes an external Clock effect
+// Tessera catches this and reports E0301_UNDECLARED_EFFECT.
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+@intent "Claims to be pure, yet secretly reads the system clock"
+pub fn supposedly_pure(x: Int) -> Int {
+  let t = Clock.now_ms()
+  return x + t
+}

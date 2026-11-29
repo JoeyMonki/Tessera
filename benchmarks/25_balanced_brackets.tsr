@@ -1,0 +1,69 @@
+module bench.brackets
+
+pub type BracketState = record {
+  stack: List<String>,
+  in_string: Bool,
+  escaped: Bool,
+  valid: Bool,
+}
+
+pub fn expected_close(open: String) -> String {
+  return match open {
+    "(" => ")",
+    "[" => "]",
+    "{" => "}",
+    _ => "",
+  }
+}
+
+@intent "Check balanced brackets (), [], {} while ignoring brackets inside quoted strings with escapes"
+pub fn is_balanced(src: String) -> Bool {
+  let init = BracketState { stack: [], in_string: false, escaped: false, valid: true }
+  let final_st = List.fold(
+    items: String.chars(src),
+    init: init,
+    f: fn(st, ch) => {
+      if not st.valid {
+        st
+      } else if st.in_string {
+        if st.escaped {
+          st with { escaped: false }
+        } else if ch == "\\" {
+          st with { escaped: true }
+        } else if ch == "\"" {
+          st with { in_string: false }
+        } else {
+          st
+        }
+      } else if ch == "\"" {
+        st with { in_string: true }
+      } else if ch == "(" or ch == "[" or ch == "{" {
+        st with { stack: List.push(list: st.stack, item: expected_close(ch)) }
+      } else if ch == ")" or ch == "]" or ch == "}" {
+        if List.is_empty(st.stack) {
+          st with { valid: false }
+        } else {
+          let top_idx = len(st.stack) - 1
+          let top = Option.unwrap_or(opt: List.get(list: st.stack, index: top_idx), default: "")
+          if top == ch {
+            st with { stack: List.slice(list: st.stack, start: 0, end: top_idx) }
+          } else {
+            st with { valid: false }
+          }
+        }
+      } else {
+        st
+      }
+    },
+  )
+  return final_st.valid and (not final_st.in_string) and List.is_empty(final_st.stack)
+}
+tests {
+  case "handles nested brackets, mismatches, and string literal escapes" {
+    expect is_balanced("fn(a: [1, {2: \"([{\"}])") == true
+    expect is_balanced("(\"escaped quote \\\" [unclosed\")") == true
+    expect is_balanced("([)]") == false
+    expect is_balanced("(((") == false
+    expect is_balanced("\"unterminated") == false
+  }
+}

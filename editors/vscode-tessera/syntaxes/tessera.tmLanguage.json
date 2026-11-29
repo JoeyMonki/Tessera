@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Tessera",
+  "scopeName": "source.tessera",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#contracts" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.tessera", "match": "//.*$" },
+        { "name": "comment.block.tessera", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.tessera entity.name.tag.tessera", "match": "@[a-zA-Z_][a-zA-Z0-9_]*" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.tessera",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.tessera", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "name": "keyword.other.contract.tessera",
+          "match": "\\b(uses|requires|ensures|where|tests|case|property|mock|expect|expect_called|expect_not_called|called|call_count|parallel)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.tessera",
+          "match": "\\b(module|import|pub|type|newtype|record|enum|effect|fn|let|return|if|else|match|for|in|with|and|or|not)\\b"
+        },
+        {
+          "name": "constant.language.boolean.tessera",
+          "match": "\\b(true|false|None)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.tessera",
+          "match": "\\b(Int|Float|Bool|String|Unit|List|Map|Option|Result|Fn|Ok|Err|Some)\\b"
+        },
+        {
+          "name": "entity.name.type.tessera",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.tessera", "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.tessera",
+          "match": "\\b[a-z_][a-zA-Z0-9_]*(?=\\s*\\()"
+        }
+      ]
+    }
+  }
+}

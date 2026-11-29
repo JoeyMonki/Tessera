@@ -1,0 +1,62 @@
+module bench.rate_limiter
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+pub type TokenBucket = record {
+  capacity: Int,
+  tokens: Int,
+  refill_per_sec: Int,
+  last_ms: Int,
+} where capacity > 0 and tokens >= 0 and tokens <= capacity and refill_per_sec > 0
+
+pub type LimitDecision = record {
+  allowed: Bool,
+  bucket: TokenBucket,
+}
+
+@intent "Refill a token bucket from Clock.now_ms and attempt to consume `cost` tokens"
+pub fn try_consume(
+  bucket: TokenBucket,
+  cost: Int where cost > 0,
+) -> LimitDecision
+  uses [Clock.now_ms]
+  ensures(res) {
+    called(Clock.now_ms)
+    res.bucket.tokens >= 0 and res.bucket.tokens <= res.bucket.capacity
+  }
+{
+  let now = Clock.now_ms()
+  let elapsed_ms = max(a: 0, b: now - bucket.last_ms)
+  let added = (elapsed_ms * bucket.refill_per_sec) / 1000
+  let refilled = min(a: bucket.capacity, b: bucket.tokens + added)
+  let next_last = if added > 0 { now } else { bucket.last_ms }
+  if refilled >= cost {
+    return LimitDecision {
+      allowed: true,
+      bucket: bucket with { tokens: refilled - cost, last_ms: next_last },
+    }
+  } else {
+    return LimitDecision {
+      allowed: false,
+      bucket: bucket with { tokens: refilled, last_ms: next_last },
+    }
+  }
+}
+tests {
+  case "allows burst, rejects exhausted, refills after elapsed time" {
+    let b0 = TokenBucket { capacity: 10, tokens: 3, refill_per_sec: 2, last_ms: 1000 }
+    mock Clock.now_ms => 1000
+    let d1 = try_consume(bucket: b0, cost: 3)
+    expect d1.allowed == true
+    expect d1.bucket.tokens == 0
+    let d2 = try_consume(bucket: d1.bucket, cost: 1)
+    expect d2.allowed == false
+    mock Clock.now_ms => 3500
+    let d3 = try_consume(bucket: d2.bucket, cost: 4)
+    expect d3.allowed == true
+    expect d3.bucket.tokens == 1
+    expect_called(Clock.now_ms, times: 3)
+  }
+}

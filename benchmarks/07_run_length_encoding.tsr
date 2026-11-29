@@ -1,0 +1,76 @@
+module bench.rle
+
+// Benchmark 07 (Exercism Run-Length Encoding):
+// Character-level encode/decode roundtrip invariant (showcasing String.chars / String.parse_int / recursive accumulation)
+
+fn format_run(ch: String, count: Int) -> String {
+  if count <= 1 {
+    return ch
+  }
+  return Int.to_string(count) + ch
+}
+
+fn encode_rec(chars: List<String>, idx: Int, cur: String, count: Int, acc: String) -> String {
+  if idx >= List.len(chars) {
+    return acc + format_run(ch: cur, count: count)
+  }
+  let c = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+  if c == cur {
+    return encode_rec(chars: chars, idx: idx + 1, cur: cur, count: count + 1, acc: acc)
+  }
+  let next_acc = acc + format_run(ch: cur, count: count)
+  return encode_rec(chars: chars, idx: idx + 1, cur: c, count: 1, acc: next_acc)
+}
+
+@intent "Run-length encoding: compress consecutive repeated characters into `<count><char>`"
+pub fn rle_encode(input: String) -> String {
+  let chars = String.chars(input)
+  if List.is_empty(chars) {
+    return ""
+  }
+  let first = Option.unwrap_or(opt: List.get(list: chars, index: 0), default: "")
+  return encode_rec(chars: chars, idx: 1, cur: first, count: 1, acc: "")
+}
+
+fn repeat_char(ch: String, times: Int) -> String {
+  if times <= 0 {
+    return ""
+  }
+  return ch + repeat_char(ch: ch, times: times - 1)
+}
+
+fn decode_rec(chars: List<String>, idx: Int, num_buf: String, acc: String) -> String {
+  if idx >= List.len(chars) {
+    return acc
+  }
+  let c = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+  let is_digit = Option.is_some(String.parse_int(c))
+  if is_digit {
+    return decode_rec(chars: chars, idx: idx + 1, num_buf: num_buf + c, acc: acc)
+  }
+  let count = if String.is_empty(num_buf) {
+    1
+  } else {
+    Option.unwrap_or(opt: String.parse_int(num_buf), default: 1)
+  }
+  let next_acc = acc + repeat_char(ch: c, times: count)
+  return decode_rec(chars: chars, idx: idx + 1, num_buf: "", acc: next_acc)
+}
+
+@intent "Run-length decoding: restore an RLE-encoded string"
+pub fn rle_decode(encoded: String) -> String {
+  let chars = String.chars(encoded)
+  return decode_rec(chars: chars, idx: 0, num_buf: "", acc: "")
+}
+tests {
+  case "Exercism canonical RLE encode/decode & roundtrip" {
+    expect rle_encode("") == ""
+    expect rle_encode("XYZ") == "XYZ"
+    expect rle_encode("AABBBCCCC") == "2A3B4C"
+    expect rle_encode("WWWWWWWWWWWWBWWWWWWWWWWWWBBBWWWWWWWWWWWWWWWWWWWWWWWWB") == "12WB12W3B24WB"
+    expect rle_decode("2A3B4C") == "AABBBCCCC"
+    expect rle_decode("12WB12W3B24WB") == "WWWWWWWWWWWWBWWWWWWWWWWWWBBBWWWWWWWWWWWWWWWWWWWWWWWWB"
+    let sample = "zzz  AAABBBBB  q"
+    expect rle_decode(rle_encode(sample)) == sample
+  }
+}

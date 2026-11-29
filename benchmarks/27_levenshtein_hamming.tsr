@@ -1,0 +1,70 @@
+module bench.edit_distance
+
+pub fn min3(a: Int, b: Int, c: Int) -> Int {
+  return min(a: a, b: min(a: b, b: c))
+}
+
+@intent "Compute Levenshtein edit distance between two strings via immutable row DP"
+pub fn levenshtein(a: String, b: String) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  let ca = String.chars(a)
+  let cb = String.chars(b)
+  let m = len(ca)
+  let n = len(cb)
+  let init_row = List.range(start: 0, end: n + 1)
+  let final_row = List.fold(
+    items: List.range(start: 0, end: m),
+    init: init_row,
+    f: fn(prev_row, i) => {
+      let ch_a = Option.unwrap_or(opt: List.get(list: ca, index: i), default: "")
+      List.fold(
+        items: List.range(start: 0, end: n),
+        init: [i + 1],
+        f: fn(cur_row, j) => {
+          let ch_b = Option.unwrap_or(opt: List.get(list: cb, index: j), default: "")
+          let cost = if ch_a == ch_b { 0 } else { 1 }
+          let del = Option.unwrap_or(opt: List.get(list: prev_row, index: j + 1), default: 0) + 1
+          let ins = Option.unwrap_or(opt: List.get(list: cur_row, index: j), default: 0) + 1
+          let sub = Option.unwrap_or(opt: List.get(list: prev_row, index: j), default: 0) + cost
+          List.push(list: cur_row, item: min3(a: del, b: ins, c: sub))
+        },
+      )
+    },
+  )
+  return Option.unwrap_or(opt: List.get(list: final_row, index: n), default: 0)
+}
+
+@intent "Compute Hamming distance for equal-length strings"
+pub fn hamming(a: String, b: String) -> Result<Int, String> {
+  let ca = String.chars(a)
+  let cb = String.chars(b)
+  if len(ca) != len(cb) {
+    return Err("length mismatch")
+  } else {
+    let dist = List.fold(
+      items: List.range(start: 0, end: len(ca)),
+      init: 0,
+      f: fn(acc, i) => {
+        if List.get(list: ca, index: i) == List.get(list: cb, index: i) {
+          acc
+        } else {
+          acc + 1
+        }
+      },
+    )
+    return Ok(dist)
+  }
+}
+tests {
+  case "levenshtein and hamming classic cases" {
+    expect levenshtein(a: "kitten", b: "sitting") == 3
+    expect levenshtein(a: "flaw", b: "lawn") == 2
+    expect levenshtein(a: "", b: "abc") == 3
+    expect levenshtein(a: "same", b: "same") == 0
+    expect hamming(a: "GAGCCTACTAACGGGAT", b: "CATCGTAATGACGGCCT") == Ok(7)
+    expect hamming(a: "ab", b: "abc") == Err("length mismatch")
+  }
+}

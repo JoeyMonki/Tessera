@@ -1,0 +1,49 @@
+module bench.float_math
+
+pub fn float_abs(x: Float) -> Float {
+  if x < 0.0 {
+    return -x
+  } else {
+    return x
+  }
+}
+
+pub fn sqrt_iter(target: Float, guess: Float where guess > 0.0, steps: Int) -> Float {
+  if steps <= 0 {
+    return guess
+  } else {
+    let next = (guess + (target / guess)) / 2.0
+    return sqrt_iter(target: target, guess: next, steps: steps - 1)
+  }
+}
+
+@intent "Approximate square root via fixed-iteration Newton-Raphson"
+pub fn newton_sqrt(x: Float) -> Float {
+  if x <= 0.0 {
+    return 0.0
+  } else {
+    return sqrt_iter(target: x, guess: x / 2.0 + 0.5, steps: 20)
+  }
+}
+
+@intent "Evaluate a polynomial using Horner's method"
+pub fn horner(coeffs: List<Float>, x: Float) -> Float {
+  return List.fold(items: coeffs, init: 0.0, f: fn(acc, c) => (acc * x) + c)
+}
+
+@intent "Linear interpolation between a and b"
+pub fn lerp(a: Float, b: Float, t: Float) -> Float {
+  return a + ((b - a) * t)
+}
+tests {
+  case "newton sqrt, horner polynomial, lerp, and negative float negation" {
+    let r = newton_sqrt(2.0)
+    expect float_abs(r * r - 2.0) < 0.000001
+    expect float_abs(newton_sqrt(9.0) - 3.0) < 0.000001
+    expect newton_sqrt(0.0) == 0.0
+    // 2x^2 - 3x + 5 at x = 4 => 32 - 12 + 5 = 25.0
+    expect horner(coeffs: [2.0, -3.0, 5.0], x: 4.0) == 25.0
+    expect lerp(a: 10.0, b: 20.0, t: 0.25) == 12.5
+    expect float_abs(-0.0) == 0.0
+  }
+}

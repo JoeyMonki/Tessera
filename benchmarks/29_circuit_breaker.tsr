@@ -1,0 +1,96 @@
+module bench.circuit_breaker
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+pub effect Upstream {
+  call(endpoint: String) -> Result<String, String>
+}
+
+pub type BreakerMode = enum {
+  Closed(failures: Int),
+  Open(opened_at: Int),
+  HalfOpen,
+}
+
+pub type Breaker = record {
+  mode: BreakerMode,
+  failure_threshold: Int,
+  cooldown_ms: Int,
+} where failure_threshold > 0 and cooldown_ms > 0
+
+pub type BreakerOutcome = record {
+  breaker: Breaker,
+  response: Result<String, String>,
+}
+
+@intent "Execute an upstream call guarded by a circuit breaker without calling upstream when Open within cooldown"
+pub fn execute_guarded(
+  breaker: Breaker,
+  endpoint: String,
+) -> BreakerOutcome
+  uses [Clock.now_ms, Upstream.call]
+  ensures(res) {
+    called(Clock.now_ms)
+  }
+{
+  let now = Clock.now_ms()
+  let should_short_circuit = match breaker.mode {
+    BreakerMode.Open(opened_at) => (now - opened_at) < breaker.cooldown_ms,
+    BreakerMode.Closed(f) => false,
+    BreakerMode.HalfOpen => false,
+  }
+  if should_short_circuit {
+    return BreakerOutcome {
+      breaker: breaker,
+      response: Err("circuit_open"),
+    }
+  } else {
+    let resp = Upstream.call(endpoint)
+    let next_mode = match resp {
+      Ok(body) => BreakerMode.Closed(0),
+      Err(err) => match breaker.mode {
+        BreakerMode.Closed(f) => {
+          let next_f = f + 1
+          if next_f >= breaker.failure_threshold {
+            BreakerMode.Open(now)
+          } else {
+            BreakerMode.Closed(next_f)
+          }
+        },
+        BreakerMode.HalfOpen => BreakerMode.Open(now),
+        BreakerMode.Open(t) => BreakerMode.Open(now),
+      },
+    }
+    return BreakerOutcome {
+      breaker: breaker with { mode: next_mode },
+      response: resp,
+    }
+  }
+}
+tests {
+  case "trips after threshold, short-circuits without calling upstream, recovers after cooldown" {
+    let b0 = Breaker { mode: BreakerMode.Closed(0), failure_threshold: 2, cooldown_ms: 5000 }
+    mock Clock.now_ms => 1000
+    mock Upstream.call => Err("timeout")
+    let r1 = execute_guarded(breaker: b0, endpoint: "/pay")
+    let r2 = execute_guarded(breaker: r1.breaker, endpoint: "/pay")
+    expect r2.breaker.mode == BreakerMode.Open(1000)
+    expect_called(Upstream.call, times: 2)
+
+    // Within cooldown: MUST NOT call Upstream.call!
+    mock Clock.now_ms => 3000
+    let r3 = execute_guarded(breaker: r2.breaker, endpoint: "/pay")
+    expect r3.response == Err("circuit_open")
+    expect_called(Upstream.call, times: 2)
+
+    // After cooldown: recovers to Closed(0)
+    mock Clock.now_ms => 7000
+    mock Upstream.call => Ok("200 OK")
+    let r4 = execute_guarded(breaker: r3.breaker, endpoint: "/pay")
+    expect r4.response == Ok("200 OK")
+    expect r4.breaker.mode == BreakerMode.Closed(0)
+    expect_called(Upstream.call, times: 3)
+  }
+}

@@ -1,0 +1,105 @@
+module bench.mini_json
+
+// Recursive AST enum with `List<JVal>`!
+pub type JVal = enum {
+  JNull,
+  JBool(b: Bool),
+  JInt(n: Int),
+  JStr(s: String),
+  JArr(items: List<JVal>),
+}
+
+pub type JParseOut = record {
+  val: JVal,
+  next: Int,
+}
+
+pub fn parse_jarr_items(
+  tokens: List<String>,
+  pos: Int,
+  acc: List<JVal>,
+) -> Result<JParseOut, String> {
+  let elem = parse_jval(tokens: tokens, pos: pos)?
+  let next_acc = List.push(list: acc, item: elem.val)
+  match List.get(list: tokens, index: elem.next) {
+    Some(sep) => {
+      if sep == "," {
+        return parse_jarr_items(tokens: tokens, pos: elem.next + 1, acc: next_acc)
+      } else if sep == "]" {
+        return Ok(JParseOut { val: JVal.JArr(next_acc), next: elem.next + 1 })
+      } else {
+        return Err("expected ',' or ']'")
+      }
+    },
+    None => return Err("unterminated array"),
+  }
+}
+
+pub fn parse_jval(tokens: List<String>, pos: Int) -> Result<JParseOut, String> {
+  let tok = match List.get(list: tokens, index: pos) {
+    Some(t) => t,
+    None => return Err("unexpected EOF"),
+  }
+  if tok == "null" {
+    return Ok(JParseOut { val: JVal.JNull, next: pos + 1 })
+  } else if tok == "true" {
+    return Ok(JParseOut { val: JVal.JBool(true), next: pos + 1 })
+  } else if tok == "false" {
+    return Ok(JParseOut { val: JVal.JBool(false), next: pos + 1 })
+  } else if tok == "[" {
+    if List.get(list: tokens, index: pos + 1) == Some("]") {
+      return Ok(JParseOut { val: JVal.JArr([]), next: pos + 2 })
+    } else {
+      return parse_jarr_items(tokens: tokens, pos: pos + 1, acc: [])
+    }
+  } else if String.starts_with(text: tok, prefix: "\"") {
+    let chars = String.chars(tok)
+    if len(chars) >= 2 and List.get(list: chars, index: len(chars) - 1) == Some("\"") {
+      let inner = List.join(items: List.slice(list: chars, start: 1, end: len(chars) - 1), sep: "")
+      return Ok(JParseOut { val: JVal.JStr(inner), next: pos + 1 })
+    } else {
+      return Err("unterminated string")
+    }
+  } else {
+    match String.parse_int(tok) {
+      Some(n) => return Ok(JParseOut { val: JVal.JInt(n), next: pos + 1 }),
+      None => return Err("invalid token: " + tok),
+    }
+  }
+}
+
+pub fn jval_sum_ints(v: JVal) -> Int {
+  return match v {
+    JVal.JNull => 0,
+    JVal.JBool(b) => 0,
+    JVal.JInt(n) => n,
+    JVal.JStr(s) => 0,
+    JVal.JArr(items) => List.fold(items: items, init: 0, f: fn(acc, x) => acc + jval_sum_ints(x)),
+  }
+}
+
+@intent "Parse space-delimited mini-JSON values including nested arrays"
+pub fn parse_mini_json(src: String) -> Result<JVal, String> {
+  let tokens = List.filter(
+    items: String.split(text: String.trim(src), sep: " "),
+    pred: fn(t) => not String.is_empty(t),
+  )
+  let out = parse_jval(tokens: tokens, pos: 0)?
+  if out.next != len(tokens) {
+    return Err("trailing input")
+  } else {
+    return Ok(out.val)
+  }
+}
+tests {
+  case "parses nested arrays, strings, bools, nulls, and sums ints" {
+    let parsed = parse_mini_json("[ 1 , [ 2 , true , \"hi\" , [ -10 , 20 ] ] , null ]")
+    expect Result.is_ok(parsed)
+    let sum = match parsed {
+      Ok(v) => jval_sum_ints(v),
+      Err(e) => -999,
+    }
+    expect sum == 13
+    expect parse_mini_json("[ 1 , ]") == Err("invalid token: ]")
+  }
+}

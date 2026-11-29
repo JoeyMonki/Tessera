@@ -1,0 +1,75 @@
+module bench.higher_order_effects
+
+// Benchmark 45 (Higher-Order Functions Returning Closures, Generic Combinators,
+// JS Reserved-Word Identifiers, & `parallel` Structured Concurrency):
+// Stress-tests closure-returning functions `Fn(A) -> B`, generic `compose<A, B, C>`,
+// JS reserved words as parameter/local names (`default`, `class`, `switch`, `const`),
+// and structured concurrency `parallel` with effect-tracking contracts
+
+pub effect PriceFeed {
+  fetch(symbol: String) -> Result<Int, String>
+}
+
+pub effect TaxFeed {
+  rate_bps(region: String) -> Int
+}
+
+@intent "Higher-order function returning a lexical closure for the affine transform x => a * x + b"
+pub fn make_linear(a: Int, b: Int) -> Fn(Int) -> Int {
+  return fn(x: Int) => a * x + b
+}
+
+@intent "Generic function composition compose<A, B, C>: returns a closure applying f then g"
+pub fn compose<A, B, C>(f: Fn(A) -> B, g: Fn(B) -> C) -> Fn(A) -> C {
+  return fn(x: A) => g(f(x))
+}
+
+@intent "Apply a pipeline of unary transform functions sequentially to an initial value"
+pub fn apply_pipeline(start: Int, ops: List<Fn(Int) -> Int>) -> Int {
+  return List.fold(items: ops, init: start, f: fn(acc, op) => op(acc))
+}
+
+@intent "Stress-test JS/TS reserved words as Tessera parameter and local variable names (safely escaped in TS codegen)"
+pub fn js_reserved_torture(class: Int, default: Int, switch: Bool) -> Int {
+  let const = class + default
+  let delete = if switch { const * 2 } else { const + 1 }
+  return delete
+}
+
+@intent "Fetch price and tax rate concurrently and compute tax-inclusive total (no async/await; compiles to Promise.all)"
+pub fn quoted_total(symbol: String, region: String) -> Result<Int, String>
+  uses [PriceFeed.fetch, TaxFeed.rate_bps]
+  ensures(res) {
+    called(PriceFeed.fetch) and called(TaxFeed.rate_bps)
+  }
+{
+  let data = parallel {
+    price_res: PriceFeed.fetch(symbol),
+    bps: TaxFeed.rate_bps(region),
+  }
+  let base = data.price_res?
+  let tax = (base * data.bps) / 10000
+  return Ok(base + tax)
+}
+tests {
+  case "higher-order returned closures, generic compose, and function pipeline" {
+    let f = make_linear(a: 3, b: 1)
+    let g = make_linear(a: 2, b: -5)
+    let fg = compose(f: f, g: g)
+    // f(4) = 13, g(13) = 21
+    expect fg(4) == 21
+    expect apply_pipeline(start: 4, ops: [f, g, fn(n: Int) => n + 9]) == 30
+  }
+  case "JS reserved words work cleanly as parameters and local names" {
+    expect js_reserved_torture(class: 10, default: 5, switch: true) == 30
+    expect js_reserved_torture(class: 10, default: 5, switch: false) == 16
+  }
+  case "parallel concurrent effects and contract trace tracking" {
+    mock PriceFeed.fetch => Ok(20000)
+    mock TaxFeed.rate_bps => 825
+    // tax = 20000 * 825 / 10000 = 1650 -> 21650
+    expect quoted_total(symbol: "TSR", region: "US") == Ok(21650)
+    expect_called(PriceFeed.fetch, times: 1)
+    expect_called(TaxFeed.rate_bps, times: 1)
+  }
+}

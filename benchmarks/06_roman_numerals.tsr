@@ -1,0 +1,50 @@
+module bench.roman_numerals
+
+// Benchmark 06 (Exercism Roman Numerals):
+// Convert integers in 1..=3999 to Roman numerals (with refined range and non-empty postcondition)
+
+@intent "Convert an integer from 1 to 3999 into a standard Roman numeral"
+pub fn to_roman(n: Int where n >= 1 and n <= 3999) -> String
+  ensures(s) {
+    len(s) > 0
+  }
+{
+  return roman_rec(n)
+}
+
+fn roman_rec(n: Int) -> String {
+  if n >= 1000 { return "M" + roman_rec(n - 1000) }
+  if n >= 900 { return "CM" + roman_rec(n - 900) }
+  if n >= 500 { return "D" + roman_rec(n - 500) }
+  if n >= 400 { return "CD" + roman_rec(n - 400) }
+  if n >= 100 { return "C" + roman_rec(n - 100) }
+  if n >= 90 { return "XC" + roman_rec(n - 90) }
+  if n >= 50 { return "L" + roman_rec(n - 50) }
+  if n >= 40 { return "XL" + roman_rec(n - 40) }
+  if n >= 10 { return "X" + roman_rec(n - 10) }
+  if n >= 9 { return "IX" + roman_rec(n - 9) }
+  if n >= 5 { return "V" + roman_rec(n - 5) }
+  if n >= 4 { return "IV" + roman_rec(n - 4) }
+  if n >= 1 { return "I" + roman_rec(n - 1) }
+  return ""
+}
+tests {
+  case "Exercism canonical Roman numeral cases" {
+    expect to_roman(1) == "I"
+    expect to_roman(4) == "IV"
+    expect to_roman(9) == "IX"
+    expect to_roman(27) == "XXVII"
+    expect to_roman(48) == "XLVIII"
+    expect to_roman(93) == "XCIII"
+    expect to_roman(141) == "CXLI"
+    expect to_roman(402) == "CDII"
+    expect to_roman(575) == "DLXXV"
+    expect to_roman(911) == "CMXI"
+    expect to_roman(1999) == "MCMXCIX"
+    expect to_roman(2026) == "MMXXVI"
+    expect to_roman(3999) == "MMMCMXCIX"
+  }
+  property "any valid year converts to a non-empty string" (n: Int where n >= 1 and n <= 3999) {
+    expect len(to_roman(n)) >= 1
+  }
+}

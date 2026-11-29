@@ -1,0 +1,145 @@
+module bench.expr_eval
+
+pub type Ast = enum {
+  Num(value: Int),
+  Neg(inner: Ast),
+  Add(left: Ast, right: Ast),
+  Sub(left: Ast, right: Ast),
+  Mul(left: Ast, right: Ast),
+  Div(left: Ast, right: Ast),
+}
+
+pub type EvalErr = enum {
+  ParseError(msg: String),
+  DivByZero,
+}
+
+pub type ParseRes = record {
+  ast: Ast,
+  next: Int,
+}
+
+pub fn parse_atom(tokens: List<String>, pos: Int) -> Result<ParseRes, EvalErr> {
+  let tok = match List.get(list: tokens, index: pos) {
+    Some(t) => t,
+    None => return Err(EvalErr.ParseError("unexpected EOF")),
+  }
+  if tok == "-" {
+    let sub = parse_atom(tokens: tokens, pos: pos + 1)?
+    return Ok(ParseRes { ast: Ast.Neg(sub.ast), next: sub.next })
+  } else if tok == "(" {
+    let inner = parse_add(tokens: tokens, pos: pos + 1)?
+    let close = List.get(list: tokens, index: inner.next)
+    if close == Some(")") {
+      return Ok(ParseRes { ast: inner.ast, next: inner.next + 1 })
+    } else {
+      return Err(EvalErr.ParseError("missing closing paren"))
+    }
+  } else {
+    match String.parse_int(tok) {
+      Some(n) => return Ok(ParseRes { ast: Ast.Num(n), next: pos + 1 }),
+      None => return Err(EvalErr.ParseError("bad token: " + tok)),
+    }
+  }
+}
+
+pub fn parse_mul_tail(tokens: List<String>, left: Ast, pos: Int) -> Result<ParseRes, EvalErr> {
+  match List.get(list: tokens, index: pos) {
+    Some(op) => {
+      if op == "*" {
+        let rhs = parse_atom(tokens: tokens, pos: pos + 1)?
+        return parse_mul_tail(tokens: tokens, left: Ast.Mul(left: left, right: rhs.ast), pos: rhs.next)
+      } else if op == "/" {
+        let rhs = parse_atom(tokens: tokens, pos: pos + 1)?
+        return parse_mul_tail(tokens: tokens, left: Ast.Div(left: left, right: rhs.ast), pos: rhs.next)
+      } else {
+        return Ok(ParseRes { ast: left, next: pos })
+      }
+    },
+    None => return Ok(ParseRes { ast: left, next: pos }),
+  }
+}
+
+pub fn parse_mul(tokens: List<String>, pos: Int) -> Result<ParseRes, EvalErr> {
+  let first = parse_atom(tokens: tokens, pos: pos)?
+  return parse_mul_tail(tokens: tokens, left: first.ast, pos: first.next)
+}
+
+pub fn parse_add_tail(tokens: List<String>, left: Ast, pos: Int) -> Result<ParseRes, EvalErr> {
+  match List.get(list: tokens, index: pos) {
+    Some(op) => {
+      if op == "+" {
+        let rhs = parse_mul(tokens: tokens, pos: pos + 1)?
+        return parse_add_tail(tokens: tokens, left: Ast.Add(left: left, right: rhs.ast), pos: rhs.next)
+      } else if op == "-" {
+        let rhs = parse_mul(tokens: tokens, pos: pos + 1)?
+        return parse_add_tail(tokens: tokens, left: Ast.Sub(left: left, right: rhs.ast), pos: rhs.next)
+      } else {
+        return Ok(ParseRes { ast: left, next: pos })
+      }
+    },
+    None => return Ok(ParseRes { ast: left, next: pos }),
+  }
+}
+
+pub fn parse_add(tokens: List<String>, pos: Int) -> Result<ParseRes, EvalErr> {
+  let first = parse_mul(tokens: tokens, pos: pos)?
+  return parse_add_tail(tokens: tokens, left: first.ast, pos: first.next)
+}
+
+pub fn eval_ast(node: Ast) -> Result<Int, EvalErr> {
+  return match node {
+    Ast.Num(v) => Ok(v),
+    Ast.Neg(inner) => {
+      let v = eval_ast(inner)?
+      Ok(-v)
+    },
+    Ast.Add(l, r) => {
+      let lv = eval_ast(l)?
+      let rv = eval_ast(r)?
+      Ok(lv + rv)
+    },
+    Ast.Sub(l, r) => {
+      let lv = eval_ast(l)?
+      let rv = eval_ast(r)?
+      Ok(lv - rv)
+    },
+    Ast.Mul(l, r) => {
+      let lv = eval_ast(l)?
+      let rv = eval_ast(r)?
+      Ok(lv * rv)
+    },
+    Ast.Div(l, r) => {
+      let lv = eval_ast(l)?
+      let rv = eval_ast(r)?
+      if rv == 0 {
+        Err(EvalErr.DivByZero)
+      } else {
+        Ok(lv / rv)
+      }
+    },
+  }
+}
+
+@intent "Parse and evaluate space-separated arithmetic expressions with precedence and parentheses"
+pub fn eval_expr_str(src: String) -> Result<Int, EvalErr> {
+  let tokens = List.filter(
+    items: String.split(text: String.trim(src), sep: " "),
+    pred: fn(t) => not String.is_empty(t),
+  )
+  let parsed = parse_add(tokens: tokens, pos: 0)?
+  if parsed.next != len(tokens) {
+    return Err(EvalErr.ParseError("trailing tokens"))
+  } else {
+    return eval_ast(parsed.ast)
+  }
+}
+tests {
+  case "operator precedence, parens, unary neg, and div by zero" {
+    expect eval_expr_str("2 + 3 * 4") == Ok(14)
+    expect eval_expr_str("( 2 + 3 ) * ( 10 - 4 ) / 3") == Ok(10)
+    expect eval_expr_str("- 5 + ( - 2 * - 3 )") == Ok(1)
+    expect eval_expr_str("10 / ( 3 - 3 )") == Err(EvalErr.DivByZero)
+    expect eval_expr_str("( 1 + 2") == Err(EvalErr.ParseError("missing closing paren"))
+  }
+}

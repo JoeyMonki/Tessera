@@ -1,0 +1,122 @@
+module infra.ratelimit
+
+// Golden Example 2: Token Bucket Rate Limiter
+// Showcases: clean separation between pure functions and Clock effects, record invariants, immutable `with` updates, and property-based fuzz testing
+
+pub type TokenBucket = record {
+  capacity: Int,
+  tokens: Int,
+  refill_per_sec: Int,
+  last_refill_ms: Int,
+} where capacity > 0
+  and tokens >= 0
+  and tokens <= capacity
+  and refill_per_sec >= 0
+  and last_refill_ms >= 0
+
+pub type AcquireOutcome = enum {
+  Allowed(bucket: TokenBucket),
+  Rejected(bucket: TokenBucket, retry_after_ms: Int),
+}
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+@intent "Pure function: refill tokens based on current timestamp, handling clock skew and clamping tokens at capacity"
+pub fn refill_bucket(
+  bucket: TokenBucket,
+  now_ms: Int where now_ms >= 0,
+) -> TokenBucket
+  ensures(next) {
+    next.capacity == bucket.capacity
+    and next.tokens >= bucket.tokens
+    and next.tokens <= bucket.capacity
+    and next.last_refill_ms >= bucket.last_refill_ms
+  }
+{
+  if now_ms <= bucket.last_refill_ms {
+    return bucket
+  }
+
+  let elapsed_ms = now_ms - bucket.last_refill_ms
+  let added = (elapsed_ms * bucket.refill_per_sec) / 1000
+  if added <= 0 {
+    return bucket
+  }
+
+  let new_tokens = min(a: bucket.capacity, b: bucket.tokens + added)
+  return bucket with {
+    tokens: new_tokens,
+    last_refill_ms: now_ms,
+  }
+}
+tests {
+  case "bucket state stays unchanged when clock moves backward" {
+    let b = TokenBucket { capacity: 10, tokens: 4, refill_per_sec: 2, last_refill_ms: 5000 }
+    let next = refill_bucket(bucket: b, now_ms: 3000)
+    expect next == b
+  }
+
+  property "tokens remain strictly within [initial, capacity] after any time advance" (
+    cap: Int where cap > 0 and cap <= 1000,
+    tok: Int where tok >= 0 and tok <= 1000,
+    dt: Int where dt >= 0 and dt <= 60000,
+  ) {
+    let init_tok = min(a: cap, b: tok)
+    let b = TokenBucket { capacity: cap, tokens: init_tok, refill_per_sec: 5, last_refill_ms: 1000 }
+    let next = refill_bucket(bucket: b, now_ms: 1000 + dt)
+    expect next.tokens >= init_tok and next.tokens <= cap
+  }
+}
+
+@intent "Attempt to consume tokens from the bucket; reads time via Clock effect for deterministic testing"
+pub fn try_acquire(
+  bucket: TokenBucket,
+  cost: Int where cost > 0,
+) -> AcquireOutcome
+  uses [Clock.now_ms]
+  ensures(res) {
+    match res {
+      AcquireOutcome.Allowed(next) => next.tokens >= 0 and next.tokens <= bucket.capacity,
+      AcquireOutcome.Rejected(_, retry_after_ms) => retry_after_ms >= 0,
+    }
+  }
+{
+  let now = Clock.now_ms()
+  let fresh = refill_bucket(bucket: bucket, now_ms: now)
+
+  if fresh.tokens >= cost {
+    let updated = fresh with { tokens: fresh.tokens - cost }
+    return AcquireOutcome.Allowed(updated)
+  }
+
+  let deficit = cost - fresh.tokens
+  let retry_ms = if fresh.refill_per_sec == 0 {
+    60000
+  } else {
+    ((deficit * 1000) + fresh.refill_per_sec - 1) / fresh.refill_per_sec
+  }
+
+  return AcquireOutcome.Rejected(bucket: fresh, retry_after_ms: retry_ms)
+}
+tests {
+  case "allows request and deducts tokens when refilled balance is sufficient" {
+    mock Clock.now_ms => 3000
+    let b = TokenBucket { capacity: 10, tokens: 1, refill_per_sec: 2, last_refill_ms: 1000 }
+    let out = try_acquire(bucket: b, cost: 4)
+    expect out == AcquireOutcome.Allowed(TokenBucket {
+      capacity: 10,
+      tokens: 1,
+      refill_per_sec: 2,
+      last_refill_ms: 3000,
+    })
+  }
+
+  case "rejects request with accurate retry wait time when tokens are insufficient" {
+    mock Clock.now_ms => 1000
+    let b = TokenBucket { capacity: 10, tokens: 1, refill_per_sec: 2, last_refill_ms: 1000 }
+    let out = try_acquire(bucket: b, cost: 4)
+    expect out == AcquireOutcome.Rejected(bucket: b, retry_after_ms: 1500)
+  }
+}

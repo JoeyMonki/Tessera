@@ -1,0 +1,62 @@
+module bench.caesar
+
+pub fn alphabet() -> List<String> {
+  return String.chars("abcdefghijklmnopqrstuvwxyz")
+}
+
+pub fn char_index_map(chars: List<String>) -> Map<String, Int> {
+  let indices = List.range(start: 0, end: len(chars))
+  return List.fold(
+    items: indices,
+    init: Map.empty(),
+    f: fn(m, i) => {
+      let c = Option.unwrap_or(opt: List.get(list: chars, index: i), default: "")
+      Map.set(map: m, key: c, value: i)
+    },
+  )
+}
+
+pub fn positive_mod(x: Int, m: Int where m > 0) -> Int
+  ensures(res) {
+    res >= 0 and res < m
+  }
+{
+  let r = x % m
+  if r < 0 {
+    return r + m
+  } else {
+    return r
+  }
+}
+
+@intent "Encrypt or decrypt ASCII lowercase text using Caesar shift supporting negative shifts"
+pub fn caesar_shift(text: String, shift: Int) -> String {
+  let alpha = alphabet()
+  let idx_map = char_index_map(alpha)
+  let chars = String.chars(String.to_lower(text))
+  let mapped = List.map(
+    items: chars,
+    f: fn(ch) => {
+      match Map.get(map: idx_map, key: ch) {
+        Some(pos) => {
+          let next_pos = positive_mod(x: pos + shift, m: 26)
+          Option.unwrap_or(opt: List.get(list: alpha, index: next_pos), default: ch)
+        },
+        None => ch,
+      }
+    },
+  )
+  return List.join(items: mapped, sep: "")
+}
+tests {
+  case "encrypt, decrypt with negative shift, preserve punctuation" {
+    let enc = caesar_shift(text: "Hello, World! xyz", shift: 3)
+    expect enc == "khoor, zruog! abc"
+    expect caesar_shift(text: enc, shift: -3) == "hello, world! xyz"
+    expect caesar_shift(text: "abc", shift: -29) == "xyz"
+  }
+  property "caesar shift round-trip holds for any shift" (s: Int where s >= -200 and s <= 200) {
+    let msg = "tessera language 2026!"
+    expect caesar_shift(text: caesar_shift(text: msg, shift: s), shift: -s) == msg
+  }
+}

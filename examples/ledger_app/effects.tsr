@@ -1,0 +1,18 @@
+module ledger.effects
+
+import ledger.types.{ Account, AccountId, TransferId }
+
+// Fine-grained external capability declarations: strictly separates ledger reads, writes, clock, and event publishing
+
+pub effect AccountStore {
+  load(id: AccountId) -> Result<Account, String>
+  save_pair(from_acc: Account, to_acc: Account) -> Result<TransferId, String>
+}
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+pub effect EventBus {
+  publish_transfer(transfer_id: TransferId, tag: String) -> Unit
+}

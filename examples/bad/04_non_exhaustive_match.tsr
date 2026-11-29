@@ -1,0 +1,17 @@
+module demo.non_exhaustive
+
+// Negative Example 4: Missing the Cancelled variant when matching on an enum state machine
+// Tessera catches this and reports E0208_NON_EXHAUSTIVE_MATCH listing the exact missing variant.
+
+pub type OrderStatus = enum {
+  Pending,
+  Paid,
+  Cancelled,
+}
+
+pub fn label(status: OrderStatus) -> String {
+  return match status {
+    OrderStatus.Pending => "pending",
+    OrderStatus.Paid => "paid",
+  }
+}

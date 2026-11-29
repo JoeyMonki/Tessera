@@ -1,0 +1,30 @@
+module demo.property_fuzz
+
+// Negative Example 5: Subtle boundary bug — forgets to clamp discount exceeding price, allowing negative totals!
+// Tessera's built-in property fuzzer automatically finds and shrinks a minimal counterexample (E0502_PROPERTY_COUNTEREXAMPLE).
+
+@intent "Compute discounted payable amount, guaranteed non-negative"
+pub fn apply_discount(
+  price: Int where price >= 0,
+  discount: Int where discount >= 0,
+) -> Int
+  ensures(res) {
+    res >= 0 and res <= price
+  }
+{
+  // BUG: missing lower-bound clamp `max(a: 0, b: price - discount)`!
+  return price - discount
+}
+tests {
+  case "regular discount case happens to pass" {
+    expect apply_discount(price: 100, discount: 20) == 80
+  }
+
+  property "discounted price never violates contract for any price and discount" (
+    price: Int where price >= 0 and price <= 500,
+    discount: Int where discount >= 0 and discount <= 500,
+  ) {
+    let final_price = apply_discount(price: price, discount: discount)
+    expect final_price >= 0
+  }
+}

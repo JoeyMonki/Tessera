@@ -1,0 +1,13 @@
+module demo.static_falsified
+
+// Negative Example 7: Statically falsifiable postcondition (provably false at compile time)
+// The Tier 2 static interval prover catches this and reports E0411_STATIC_CONTRACT_FALSIFIED!
+
+@intent "Promises a non-negative integer, but erroneously returns a negative value"
+pub fn always_negative(x: Int where x > 0) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  return -x
+}

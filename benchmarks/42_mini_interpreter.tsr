@@ -1,0 +1,175 @@
+module bench.mini_interpreter
+
+// Benchmark 42 (Mini Functional Language Interpreter — Crafting Interpreters / Monkey style):
+// Stress-tests mutually recursive ADTs (Expr <-> RuntimeVal with nested Map env), lexical closure capture,
+// variable shadowing, curried higher-order application, short-circuiting if, and runtime error propagation via `?`
+
+pub type BinOp = enum {
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Eq,
+  Lt,
+}
+
+pub type Expr = enum {
+  ELit(n: Int),
+  EBool(b: Bool),
+  EVar(name: String),
+  ENeg(inner: Expr),
+  EBin(op: BinOp, left: Expr, right: Expr),
+  EIf(cond: Expr, then_e: Expr, else_e: Expr),
+  ELet(name: String, val: Expr, body: Expr),
+  ELam(param: String, body: Expr),
+  EApp(callee: Expr, arg: Expr),
+}
+
+pub type RuntimeVal = enum {
+  VInt(n: Int),
+  VBool(b: Bool),
+  VClosure(param: String, body: Expr, env: Map<String, RuntimeVal>),
+}
+
+pub type EvalError = enum {
+  UnboundVar(name: String),
+  TypeError(msg: String),
+  DivisionByZero,
+}
+
+fn eval_bin(op: BinOp, lv: RuntimeVal, rv: RuntimeVal) -> Result<RuntimeVal, EvalError> {
+  return match op {
+    BinOp.Eq => Ok(RuntimeVal.VBool(lv == rv)),
+    _ => match lv {
+      RuntimeVal.VInt(a) => match rv {
+        RuntimeVal.VInt(b) => match op {
+          BinOp.Add => Ok(RuntimeVal.VInt(a + b)),
+          BinOp.Sub => Ok(RuntimeVal.VInt(a - b)),
+          BinOp.Mul => Ok(RuntimeVal.VInt(a * b)),
+          BinOp.Div => if b == 0 {
+            Err(EvalError.DivisionByZero)
+          } else {
+            Ok(RuntimeVal.VInt(a / b))
+          },
+          BinOp.Lt => Ok(RuntimeVal.VBool(a < b)),
+          BinOp.Eq => Ok(RuntimeVal.VBool(a == b)),
+        },
+        _ => Err(EvalError.TypeError("expected Int rhs")),
+      },
+      _ => Err(EvalError.TypeError("expected Int lhs")),
+    },
+  }
+}
+
+@intent "Evaluate a functional mini-language AST in an immutable lexical environment (closures, currying, shadowing, and short-circuit branches)"
+pub fn eval_expr(expr: Expr, env: Map<String, RuntimeVal>) -> Result<RuntimeVal, EvalError> {
+  return match expr {
+    Expr.ELit(n) => Ok(RuntimeVal.VInt(n)),
+    Expr.EBool(b) => Ok(RuntimeVal.VBool(b)),
+    Expr.EVar(name) => match Map.get(map: env, key: name) {
+      Some(v) => Ok(v),
+      None => Err(EvalError.UnboundVar(name)),
+    },
+    Expr.ENeg(inner) => match eval_expr(expr: inner, env: env)? {
+      RuntimeVal.VInt(n) => Ok(RuntimeVal.VInt(-n)),
+      _ => Err(EvalError.TypeError("negation requires Int")),
+    },
+    Expr.EBin(op, left, right) => {
+      let lv = eval_expr(expr: left, env: env)?
+      let rv = eval_expr(expr: right, env: env)?
+      eval_bin(op: op, lv: lv, rv: rv)
+    },
+    Expr.EIf(cond, then_e, else_e) => match eval_expr(expr: cond, env: env)? {
+      RuntimeVal.VBool(flag) => if flag {
+        eval_expr(expr: then_e, env: env)
+      } else {
+        eval_expr(expr: else_e, env: env)
+      },
+      _ => Err(EvalError.TypeError("if condition must be Bool")),
+    },
+    Expr.ELet(name, val_expr, body) => {
+      let v = eval_expr(expr: val_expr, env: env)?
+      let next_env = Map.set(map: env, key: name, value: v)
+      eval_expr(expr: body, env: next_env)
+    },
+    Expr.ELam(param, body) => Ok(RuntimeVal.VClosure(param: param, body: body, env: env)),
+    Expr.EApp(callee, arg) => {
+      let fn_val = eval_expr(expr: callee, env: env)?
+      let arg_val = eval_expr(expr: arg, env: env)?
+      match fn_val {
+        RuntimeVal.VClosure(param, body, cap_env) => {
+          let call_env = Map.set(map: cap_env, key: param, value: arg_val)
+          eval_expr(expr: body, env: call_env)
+        },
+        _ => Err(EvalError.TypeError("attempted to call non-function")),
+      }
+    },
+  }
+}
+
+@intent "Run curried closure and lexical shadowing program: let x = 10 in let add_x = (fn y => x + y) in let x = 999 in add_x(32)"
+pub fn run_lexical_closure_demo() -> Result<RuntimeVal, EvalError> {
+  // let x = 10 in
+  //   let add_x = fn(y) => x + y in
+  //     let x = 999 in
+  //       add_x(32)   ==> must be 42 (lexical scope, NOT 1031 dynamic scope!)
+  let prog = Expr.ELet(
+    name: "x",
+    val: Expr.ELit(10),
+    body: Expr.ELet(
+      name: "add_x",
+      val: Expr.ELam(
+        param: "y",
+        body: Expr.EBin(op: BinOp.Add, left: Expr.EVar("x"), right: Expr.EVar("y")),
+      ),
+      body: Expr.ELet(
+        name: "x",
+        val: Expr.ELit(999),
+        body: Expr.EApp(callee: Expr.EVar("add_x"), arg: Expr.ELit(32)),
+      ),
+    ),
+  )
+  return eval_expr(expr: prog, env: Map.empty())
+}
+
+@intent "Run curried two-argument higher-order function: let mk = fn a => fn b => if a < b then b - a else a - b in mk(7)(20)"
+pub fn run_curried_if_demo() -> Result<RuntimeVal, EvalError> {
+  let mk = Expr.ELam(
+    param: "a",
+    body: Expr.ELam(
+      param: "b",
+      body: Expr.EIf(
+        cond: Expr.EBin(op: BinOp.Lt, left: Expr.EVar("a"), right: Expr.EVar("b")),
+        then_e: Expr.EBin(op: BinOp.Sub, left: Expr.EVar("b"), right: Expr.EVar("a")),
+        else_e: Expr.EBin(op: BinOp.Sub, left: Expr.EVar("a"), right: Expr.EVar("b")),
+      ),
+    ),
+  )
+  let app = Expr.EApp(
+    callee: Expr.EApp(callee: mk, arg: Expr.ELit(7)),
+    arg: Expr.ELit(20),
+  )
+  return eval_expr(expr: app, env: Map.empty())
+}
+tests {
+  case "lexical closures and curried higher-order evaluation" {
+    expect run_lexical_closure_demo() == Ok(RuntimeVal.VInt(42))
+    expect run_curried_if_demo() == Ok(RuntimeVal.VInt(13))
+  }
+  case "short-circuit if avoids division by zero and runtime errors are reported accurately" {
+    let safe_if = Expr.EIf(
+      cond: Expr.EBool(true),
+      then_e: Expr.ELit(7),
+      else_e: Expr.EBin(op: BinOp.Div, left: Expr.ELit(1), right: Expr.ELit(0)),
+    )
+    expect eval_expr(expr: safe_if, env: Map.empty()) == Ok(RuntimeVal.VInt(7))
+
+    let div0 = Expr.EBin(op: BinOp.Div, left: Expr.ELit(10), right: Expr.ELit(0))
+    expect eval_expr(expr: div0, env: Map.empty()) == Err(EvalError.DivisionByZero)
+
+    let bad_call = Expr.EApp(callee: Expr.ELit(5), arg: Expr.ELit(1))
+    expect eval_expr(expr: bad_call, env: Map.empty()) == Err(EvalError.TypeError("attempted to call non-function"))
+
+    expect eval_expr(expr: Expr.EVar("missing"), env: Map.empty()) == Err(EvalError.UnboundVar("missing"))
+  }
+}

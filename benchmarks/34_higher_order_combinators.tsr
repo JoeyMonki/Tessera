@@ -1,0 +1,38 @@
+module bench.higher_order
+
+// Extreme torture: higher-order generic functions, currying, returning closures,
+// and nested `Fn(A) -> Fn(B) -> C` types!
+
+pub fn compose<A, B, C>(f: Fn(B) -> C, g: Fn(A) -> B) -> Fn(A) -> C {
+  return fn(x) => f(g(x))
+}
+
+pub fn make_adder(base: Int) -> Fn(Int) -> Int {
+  return fn(x) => base + x
+}
+
+pub fn make_curried_linear(slope: Int) -> Fn(Int) -> Fn(Int) -> Int {
+  return fn(intercept) => fn(x) => (slope * x) + intercept
+}
+
+pub fn apply_twice<T>(f: Fn(T) -> T, x: T) -> T {
+  return f(f(x))
+}
+
+pub fn pipeline_demo(n: Int) -> Int {
+  let add10 = make_adder(10)
+  let double = fn(v: Int) => v * 2
+  let h = compose(f: add10, g: double)
+  let linear_fn_maker = make_curried_linear(3)
+  let line = linear_fn_maker(5)
+  let stepped = apply_twice(f: h, x: n)
+  return stepped + line(n)
+}
+tests {
+  case "currying, composition, and generic apply_twice" {
+    // n = 4: h(4) = 18, h(18) = 46; line(4) = 17 => 63
+    expect pipeline_demo(4) == 63
+    // n = 0: h(0) = 10, h(10) = 30; line(0) = 5 => 35
+    expect pipeline_demo(0) == 35
+  }
+}

@@ -1,0 +1,73 @@
+module bench.bst
+
+// Recursive generic ADT! Stress-tests checker, eval, fmt, and TS codegen on `Tree<T>`.
+pub type Tree<T> = enum {
+  Empty,
+  Node(val: T, left: Tree<T>, right: Tree<T>),
+}
+
+@intent "Insert an integer into a persistent Binary Search Tree"
+pub fn bst_insert(tree: Tree<Int>, x: Int) -> Tree<Int> {
+  return match tree {
+    Tree.Empty => Tree.Node(val: x, left: Tree.Empty, right: Tree.Empty),
+    Tree.Node(val, left, right) => {
+      if x < val {
+        Tree.Node(val: val, left: bst_insert(tree: left, x: x), right: right)
+      } else if x > val {
+        Tree.Node(val: val, left: left, right: bst_insert(tree: right, x: x))
+      } else {
+        Tree.Node(val: val, left: left, right: right)
+      }
+    },
+  }
+}
+
+pub fn bst_contains(tree: Tree<Int>, target: Int) -> Bool {
+  return match tree {
+    Tree.Empty => false,
+    Tree.Node(val, left, right) => {
+      if target == val {
+        true
+      } else if target < val {
+        bst_contains(tree: left, target: target)
+      } else {
+        bst_contains(tree: right, target: target)
+      }
+    },
+  }
+}
+
+pub fn bst_inorder(tree: Tree<Int>) -> List<Int> {
+  return match tree {
+    Tree.Empty => [],
+    Tree.Node(val, left, right) => {
+      let l = bst_inorder(left)
+      let r = bst_inorder(right)
+      List.concat(a: List.push(list: l, item: val), b: r)
+    },
+  }
+}
+
+pub fn bst_height<T>(tree: Tree<T>) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  return match tree {
+    Tree.Empty => 0,
+    Tree.Node(val, left, right) => 1 + max(a: bst_height(left), b: bst_height(right)),
+  }
+}
+
+pub fn bst_from_list(xs: List<Int>) -> Tree<Int> {
+  return List.fold(items: xs, init: Tree.Empty, f: fn(acc, x) => bst_insert(tree: acc, x: x))
+}
+tests {
+  case "insert, search, deduplicate, inorder, and height" {
+    let t = bst_from_list([5, 3, 7, 1, 4, 7, 9, 3])
+    expect bst_inorder(t) == [1, 3, 4, 5, 7, 9]
+    expect bst_contains(tree: t, target: 4) == true
+    expect bst_contains(tree: t, target: 6) == false
+    expect bst_height(t) == 3
+  }
+}

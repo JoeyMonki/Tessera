@@ -1,0 +1,132 @@
+module hub.checkout
+
+import hub.models.{ CartLine, CheckoutError, CheckoutReceipt, Envelope, Sku }
+import hub.pricing.{ all_in_stock, apply_coupon_percent, compute_active_subtotal, summarize_skus }
+
+// Service orchestration layer: concurrent inventory Map & coupon lookups + generic Envelope<CheckoutReceipt, CheckoutError>
+
+pub effect InventoryStore {
+  snapshot() -> Result<Map<Sku, Int>, String>
+  reserve(sku_summary: String, amount_cents: Int) -> Result<Unit, String>
+}
+
+pub effect CouponStore {
+  lookup_percent(code: String) -> Option<Int>
+}
+
+pub effect Clock {
+  now_ms() -> Int
+}
+
+@intent "Fetch inventory snapshot and coupon concurrently, validate cart, apply discount, reserve stock, and return a timestamped generic Envelope"
+pub fn checkout_cart(
+  lines: List<CartLine>,
+  coupon_code: Option<String>,
+) -> Envelope<CheckoutReceipt, CheckoutError>
+  uses [InventoryStore.snapshot, InventoryStore.reserve, CouponStore.lookup_percent, Clock.now_ms]
+  ensures(env) {
+    match env {
+      Envelope.Success(data, _) => data.payable_cents >= 0
+                                   and data.payable_cents <= data.subtotal_cents
+                                   and called(InventoryStore.reserve),
+      Envelope.Failure(err, _) => match err {
+        CheckoutError.StoreError(_) => true,
+        _ => not called(InventoryStore.reserve),
+      },
+    }
+  }
+{
+  let now = Clock.now_ms()
+  let active = List.filter(items: lines, pred: fn(l) => l.active)
+  if List.is_empty(active) {
+    return Envelope.Failure(error: CheckoutError.EmptyCart, timestamp_ms: now)
+  }
+
+  let fetched = parallel {
+    stock_res: InventoryStore.snapshot(),
+    discount_pct: match coupon_code {
+      Some(code) => Option.unwrap_or(opt: CouponStore.lookup_percent(code), default: 0),
+      None => 0,
+    },
+  }
+
+  let stock = match fetched.stock_res {
+    Ok(m) => m,
+    Err(reason) => return Envelope.Failure(error: CheckoutError.StoreError(reason), timestamp_ms: now),
+  }
+
+  if not all_in_stock(lines: active, stock: stock) {
+    let first_missing = List.find(
+      items: active,
+      pred: fn(l) => Option.unwrap_or(opt: Map.get(map: stock, key: l.sku), default: 0) < l.qty,
+    )
+    return match first_missing {
+      Some(bad) => Envelope.Failure(
+        error: CheckoutError.OutOfStock(
+          sku: bad.sku,
+          requested: bad.qty,
+          available: Option.unwrap_or(opt: Map.get(map: stock, key: bad.sku), default: 0),
+        ),
+        timestamp_ms: now,
+      ),
+      None => Envelope.Failure(error: CheckoutError.EmptyCart, timestamp_ms: now),
+    }
+  }
+
+  let subtotal = compute_active_subtotal(active)
+  let pct = clamp(value: fetched.discount_pct, low: 0, high: 100)
+  let payable = apply_coupon_percent(subtotal_cents: subtotal, percent_off: pct)
+  let discount = subtotal - payable
+  let summary = summarize_skus(active)
+
+  match InventoryStore.reserve(sku_summary: summary, amount_cents: payable) {
+    Ok(_) => (),
+    Err(reason) => return Envelope.Failure(error: CheckoutError.StoreError(reason), timestamp_ms: now),
+  }
+
+  return Envelope.Success(
+    data: CheckoutReceipt {
+      sku_summary: summary,
+      subtotal_cents: subtotal,
+      discount_cents: discount,
+      payable_cents: payable,
+    },
+    timestamp_ms: now,
+  )
+}
+tests {
+  case "in-stock cart with 20% coupon checks out and reserves inventory" {
+    let s1 = Map.set(map: Map.empty(), key: Sku("GPU-1"), value: 10)
+    mock Clock.now_ms => 1750000000
+    mock InventoryStore.snapshot => Ok(s1)
+    mock CouponStore.lookup_percent => Some(20)
+    mock InventoryStore.reserve => Ok(())
+
+    let cart = [CartLine { sku: Sku("GPU-1"), unit_price_cents: 50000, qty: 2, active: true }]
+    let res = checkout_cart(lines: cart, coupon_code: Some("VIP20"))
+    expect res == Envelope.Success(
+      data: CheckoutReceipt {
+        sku_summary: "GPU-1",
+        subtotal_cents: 100000,
+        discount_cents: 20000,
+        payable_cents: 80000,
+      },
+      timestamp_ms: 1750000000,
+    )
+    expect_called(InventoryStore.reserve, times: 1)
+  }
+
+  case "insufficient stock returns exact out-of-stock SKU without calling reserve" {
+    let s1 = Map.set(map: Map.empty(), key: Sku("GPU-1"), value: 1)
+    mock Clock.now_ms => 1750000000
+    mock InventoryStore.snapshot => Ok(s1)
+
+    let cart = [CartLine { sku: Sku("GPU-1"), unit_price_cents: 50000, qty: 3, active: true }]
+    let res = checkout_cart(lines: cart, coupon_code: None)
+    expect res == Envelope.Failure(
+      error: CheckoutError.OutOfStock(sku: Sku("GPU-1"), requested: 3, available: 1),
+      timestamp_ms: 1750000000,
+    )
+    expect_not_called(InventoryStore.reserve)
+  }
+}

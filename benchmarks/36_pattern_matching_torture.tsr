@@ -1,0 +1,56 @@
+module bench.pattern_torture
+
+pub type Packet = enum {
+  Ping,
+  Data(code: Int, payload: Option<String>),
+  Wrapped(inner: Result<Option<Int>, String>),
+}
+
+@intent "Exercise nested constructor patterns, negative int literals, bool/string patterns, and wildcards"
+pub fn classify_int(n: Int) -> String {
+  return match n {
+    -1 => "minus_one",
+    0 => "zero",
+    1 => "one",
+    _ => "other",
+  }
+}
+
+pub fn decode_packet(p: Packet) -> Int {
+  return match p {
+    Packet.Ping => 0,
+    Packet.Data(code, Some(txt)) => code + len(txt),
+    Packet.Data(code, None) => code * -1,
+    Packet.Wrapped(Ok(Some(v))) => v * 10,
+    Packet.Wrapped(Ok(None)) => -2,
+    Packet.Wrapped(Err(_)) => -99,
+  }
+}
+
+pub fn bool_pair_score(a: Bool, b: Bool) -> Int {
+  return match a {
+    true => match b {
+      true => 3,
+      false => 2,
+    },
+    false => match b {
+      true => 1,
+      false => 0,
+    },
+  }
+}
+tests {
+  case "nested patterns and negative integer literals" {
+    expect classify_int(-1) == "minus_one"
+    expect classify_int(0) == "zero"
+    expect classify_int(1) == "one"
+    expect classify_int(42) == "other"
+    expect decode_packet(Packet.Ping) == 0
+    expect decode_packet(Packet.Data(code: 10, payload: Some("abc"))) == 13
+    expect decode_packet(Packet.Data(code: 10, payload: None)) == -10
+    expect decode_packet(Packet.Wrapped(Ok(Some(7)))) == 70
+    expect decode_packet(Packet.Wrapped(Ok(None))) == -2
+    expect decode_packet(Packet.Wrapped(Err("boom"))) == -99
+    expect bool_pair_score(a: true, b: false) == 2
+  }
+}

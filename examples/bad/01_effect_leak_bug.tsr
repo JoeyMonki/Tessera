@@ -1,0 +1,29 @@
+module demo.effect_leak
+
+// Negative Example 1: Wrong side-effect ordering — writes to the DB before calling the payment gateway, corrupting the ledger if the gateway fails!
+// Tessera's static effect-contract path analysis catches this and reports E0401_STATIC_EFFECT_CONTRACT_VIOLATION.
+
+pub effect Db {
+  record_refund(order_id: String, amount: Int) -> Result<Unit, String>
+}
+
+pub effect Gateway {
+  refund(order_id: String, amount: Int) -> Result<String, String>
+}
+
+@intent "Never write to the database when a refund fails"
+pub fn buggy_refund(order_id: String, amount: Int where amount > 0) -> Result<String, String>
+  uses [Db.record_refund, Gateway.refund]
+  ensures(res) {
+    match res {
+      Ok(_) => called(Db.record_refund),
+      Err(_) => not called(Db.record_refund),
+    }
+  }
+{
+  // BUG: writes to the database first!
+  let _w = Db.record_refund(order_id: order_id, amount: amount)?
+  // If the payment gateway fails here, the DB write above has already polluted the ledger
+  let tx = Gateway.refund(order_id: order_id, amount: amount)?
+  return Ok(tx)
+}

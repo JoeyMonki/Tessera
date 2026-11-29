@@ -1,0 +1,95 @@
+module bench.accounting
+
+pub type AccountCode = newtype String where len(self) >= 3
+pub type PositiveCents = newtype Int where self > 0
+
+pub type Side = enum {
+  Debit,
+  Credit,
+}
+
+pub type EntryLine = record {
+  account: AccountCode,
+  side: Side,
+  amount: PositiveCents,
+}
+
+pub type JournalEntry = record {
+  id: String,
+  lines: List<EntryLine>,
+}
+
+pub fn sum_side(lines: List<EntryLine>, target: Side) -> Int {
+  return List.fold(
+    items: lines,
+    init: 0,
+    f: fn(acc, line) => {
+      if line.side == target {
+        acc + line.amount.value
+      } else {
+        acc
+      }
+    },
+  )
+}
+
+@intent "Validate and post a balanced double-entry journal entry into an immutable account balance map"
+pub fn post_entry(
+  balances: Map<AccountCode, Int>,
+  entry: JournalEntry,
+) -> Result<Map<AccountCode, Int>, String> {
+  if List.is_empty(entry.lines) {
+    return Err("empty_journal_entry")
+  } else {
+    let debits = sum_side(lines: entry.lines, target: Side.Debit)
+    let credits = sum_side(lines: entry.lines, target: Side.Credit)
+    if debits != credits {
+      return Err("unbalanced_entry")
+    } else {
+      let next = List.fold(
+        items: entry.lines,
+        init: balances,
+        f: fn(m, line) => {
+          let cur = Option.unwrap_or(opt: Map.get(map: m, key: line.account), default: 0)
+          let delta = match line.side {
+            Side.Debit => line.amount.value,
+            Side.Credit => -(line.amount.value),
+          }
+          Map.set(map: m, key: line.account, value: cur + delta)
+        },
+      )
+      return Ok(next)
+    }
+  }
+}
+
+pub fn net_trial_balance(balances: Map<AccountCode, Int>) -> Int {
+  return List.fold(items: Map.values(balances), init: 0, f: fn(acc, v) => acc + v)
+}
+tests {
+  case "balanced entry posts cleanly and maintains zero trial balance" {
+    let cash = AccountCode("1000-CASH")
+    let rev = AccountCode("4000-REV")
+    let tax = AccountCode("2100-TAX")
+    let entry = JournalEntry {
+      id: "je_1",
+      lines: [
+        EntryLine { account: cash, side: Side.Debit, amount: PositiveCents(1100) },
+        EntryLine { account: rev, side: Side.Credit, amount: PositiveCents(1000) },
+        EntryLine { account: tax, side: Side.Credit, amount: PositiveCents(100) },
+      ],
+    }
+    let res = post_entry(balances: Map.empty(), entry: entry)
+    expect Result.is_ok(res)
+    let b = Result.unwrap_or(res: res, default: Map.empty())
+    expect Map.get(map: b, key: cash) == Some(1100)
+    expect Map.get(map: b, key: rev) == Some(-1000)
+    expect net_trial_balance(b) == 0
+
+    let bad = JournalEntry {
+      id: "je_bad",
+      lines: [EntryLine { account: cash, side: Side.Debit, amount: PositiveCents(500) }],
+    }
+    expect post_entry(balances: b, entry: bad) == Err("unbalanced_entry")
+  }
+}

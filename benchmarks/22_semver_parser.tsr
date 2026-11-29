@@ -1,0 +1,73 @@
+module bench.semver
+
+pub type SemVer = record {
+  major: Int,
+  minor: Int,
+  patch: Int,
+} where major >= 0 and minor >= 0 and patch >= 0
+
+pub type Ordering = enum {
+  Less,
+  Equal,
+  Greater,
+}
+
+@intent "Parse a strict MAJOR.MINOR.PATCH semantic version string"
+pub fn parse_semver(raw: String) -> Result<SemVer, String> {
+  let parts = String.split(text: String.trim(raw), sep: ".")
+  if len(parts) != 3 {
+    return Err("expected 3 dot-separated numeric parts")
+  } else {
+    let s0 = Option.unwrap_or(opt: List.get(list: parts, index: 0), default: "")
+    let s1 = Option.unwrap_or(opt: List.get(list: parts, index: 1), default: "")
+    let s2 = Option.unwrap_or(opt: List.get(list: parts, index: 2), default: "")
+    let maj = match String.parse_int(s0) {
+      Some(n) => n,
+      None => return Err("invalid major"),
+    }
+    let min_v = match String.parse_int(s1) {
+      Some(n) => n,
+      None => return Err("invalid minor"),
+    }
+    let pat = match String.parse_int(s2) {
+      Some(n) => n,
+      None => return Err("invalid patch"),
+    }
+    if maj < 0 or min_v < 0 or pat < 0 {
+      return Err("negative version component")
+    } else {
+      return Ok(SemVer { major: maj, minor: min_v, patch: pat })
+    }
+  }
+}
+
+@intent "Compare two semantic versions lexicographically"
+pub fn compare_semver(a: SemVer, b: SemVer) -> Ordering {
+  if a.major != b.major {
+    return if a.major < b.major { Ordering.Less } else { Ordering.Greater }
+  } else if a.minor != b.minor {
+    return if a.minor < b.minor { Ordering.Less } else { Ordering.Greater }
+  } else if a.patch != b.patch {
+    return if a.patch < b.patch { Ordering.Less } else { Ordering.Greater }
+  } else {
+    return Ordering.Equal
+  }
+}
+tests {
+  case "parses and compares semantic versions" {
+    let v1 = parse_semver("1.10.2")
+    let v2 = parse_semver("1.2.99")
+    expect v1 == Ok(SemVer { major: 1, minor: 10, patch: 2 })
+    expect v2 == Ok(SemVer { major: 1, minor: 2, patch: 99 })
+    expect parse_semver("1.-2.0") == Err("negative version component")
+    expect parse_semver("1.2") == Err("expected 3 dot-separated numeric parts")
+    expect compare_semver(
+      a: SemVer { major: 1, minor: 10, patch: 2 },
+      b: SemVer { major: 1, minor: 2, patch: 99 },
+    ) == Ordering.Greater
+    expect compare_semver(
+      a: SemVer { major: 2, minor: 0, patch: 0 },
+      b: SemVer { major: 2, minor: 0, patch: 0 },
+    ) == Ordering.Equal
+  }
+}

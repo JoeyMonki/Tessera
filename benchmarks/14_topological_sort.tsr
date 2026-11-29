@@ -1,0 +1,114 @@
+module bench.topo_sort
+
+pub type Edge = record {
+  from: String,
+  to: String,
+}
+
+pub type TopoError = enum {
+  CycleDetected(remaining: Int),
+}
+
+pub type KahnStep = record {
+  indeg: Map<String, Int>,
+  queue: List<String>,
+}
+
+pub fn kahn_loop(
+  adj: Map<String, List<String>>,
+  indeg: Map<String, Int>,
+  queue: List<String>,
+  order: List<String>,
+  total: Int,
+) -> Result<List<String>, TopoError> {
+  if List.is_empty(queue) {
+    if len(order) == total {
+      return Ok(order)
+    } else {
+      return Err(TopoError.CycleDetected(total - len(order)))
+    }
+  } else {
+    let cur = match List.get(list: queue, index: 0) {
+      Some(n) => n,
+      None => return Err(TopoError.CycleDetected(total - len(order))),
+    }
+    let rest_q = List.slice(list: queue, start: 1, end: len(queue))
+    let next_order = List.push(list: order, item: cur)
+    let neighbors = Option.unwrap_or(opt: Map.get(map: adj, key: cur), default: [])
+    let updated = List.fold(
+      items: neighbors,
+      init: KahnStep { indeg: indeg, queue: rest_q },
+      f: fn(st, nb) => {
+        let deg = Option.unwrap_or(opt: Map.get(map: st.indeg, key: nb), default: 0) - 1
+        let m2 = Map.set(map: st.indeg, key: nb, value: deg)
+        let q2 = if deg == 0 { List.push(list: st.queue, item: nb) } else { st.queue }
+        KahnStep { indeg: m2, queue: q2 }
+      },
+    )
+    return kahn_loop(
+      adj: adj,
+      indeg: updated.indeg,
+      queue: updated.queue,
+      order: next_order,
+      total: total,
+    )
+  }
+}
+
+@intent "Topological sort via Kahn's algorithm with cycle detection"
+pub fn topo_sort(nodes: List<String>, edges: List<Edge>) -> Result<List<String>, TopoError> {
+  let init_indeg = List.fold(
+    items: nodes,
+    init: Map.empty(),
+    f: fn(m, n) => Map.set(map: m, key: n, value: 0),
+  )
+  let init_adj: Map<String, List<String>> = List.fold(
+    items: nodes,
+    init: Map.empty(),
+    f: fn(m, n) => Map.set(map: m, key: n, value: []),
+  )
+  let indeg = List.fold(
+    items: edges,
+    init: init_indeg,
+    f: fn(m, e) => {
+      let cur = Option.unwrap_or(opt: Map.get(map: m, key: e.to), default: 0)
+      Map.set(map: m, key: e.to, value: cur + 1)
+    },
+  )
+  let adj = List.fold(
+    items: edges,
+    init: init_adj,
+    f: fn(m, e) => {
+      let cur = Option.unwrap_or(opt: Map.get(map: m, key: e.from), default: [])
+      Map.set(map: m, key: e.from, value: List.push(list: cur, item: e.to))
+    },
+  )
+  let ready = List.filter(
+    items: nodes,
+    pred: fn(n) => Option.unwrap_or(opt: Map.get(map: indeg, key: n), default: 1) == 0,
+  )
+  return kahn_loop(adj: adj, indeg: indeg, queue: ready, order: [], total: len(nodes))
+}
+tests {
+  case "orders DAG and detects cycle" {
+    let dag = topo_sort(
+      nodes: ["A", "B", "C", "D"],
+      edges: [
+        Edge { from: "A", to: "B" },
+        Edge { from: "A", to: "C" },
+        Edge { from: "B", to: "D" },
+        Edge { from: "C", to: "D" },
+      ],
+    )
+    expect dag == Ok(["A", "B", "C", "D"])
+    let cyc = topo_sort(
+      nodes: ["X", "Y", "Z"],
+      edges: [
+        Edge { from: "X", to: "Y" },
+        Edge { from: "Y", to: "Z" },
+        Edge { from: "Z", to: "Y" },
+      ],
+    )
+    expect cyc == Err(TopoError.CycleDetected(2))
+  }
+}

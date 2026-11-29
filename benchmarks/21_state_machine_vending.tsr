@@ -1,0 +1,139 @@
+module bench.vending_fsm
+
+pub type VendingMode = enum {
+  Idle,
+  Accepting,
+  Dispensing(sku: String),
+}
+
+pub type VendingState = record {
+  mode: VendingMode,
+  balance: Int,
+  stock: Map<String, Int>,
+  prices: Map<String, Int>,
+} where balance >= 0
+
+pub type VendingEvent = enum {
+  InsertCoin(cents: Int),
+  Select(sku: String),
+  CompleteDispense,
+  Cancel,
+}
+
+pub type VendingErr = enum {
+  InvalidCoin(cents: Int),
+  BusyDispensing,
+  UnknownSku(sku: String),
+  OutOfStock(sku: String),
+  InsufficientFunds(needed: Int, have: Int),
+  NotDispensing,
+}
+
+pub type VendingTransition = record {
+  state: VendingState,
+  refunded: Int,
+  dispensed: Option<String>,
+}
+
+@intent "Deterministic finite state machine for a vending machine with strict balance invariants"
+pub fn step_vending(
+  state: VendingState,
+  event: VendingEvent,
+) -> Result<VendingTransition, VendingErr> {
+  return match event {
+    VendingEvent.InsertCoin(cents) => {
+      if cents <= 0 {
+        Err(VendingErr.InvalidCoin(cents))
+      } else {
+        match state.mode {
+          VendingMode.Dispensing(s) => Err(VendingErr.BusyDispensing),
+          VendingMode.Idle => Ok(VendingTransition {
+            state: state with { mode: VendingMode.Accepting, balance: state.balance + cents },
+            refunded: 0,
+            dispensed: None,
+          }),
+          VendingMode.Accepting => Ok(VendingTransition {
+            state: state with { balance: state.balance + cents },
+            refunded: 0,
+            dispensed: None,
+          }),
+        }
+      }
+    },
+    VendingEvent.Select(sku) => {
+      match state.mode {
+        VendingMode.Dispensing(s) => Err(VendingErr.BusyDispensing),
+        _ => {
+          let price = match Map.get(map: state.prices, key: sku) {
+            Some(p) => p,
+            None => return Err(VendingErr.UnknownSku(sku)),
+          }
+          let qty = Option.unwrap_or(opt: Map.get(map: state.stock, key: sku), default: 0)
+          if qty <= 0 {
+            Err(VendingErr.OutOfStock(sku))
+          } else if state.balance < price {
+            Err(VendingErr.InsufficientFunds(needed: price, have: state.balance))
+          } else {
+            let change = state.balance - price
+            let next_stock = Map.set(map: state.stock, key: sku, value: qty - 1)
+            Ok(VendingTransition {
+              state: state with {
+                mode: VendingMode.Dispensing(sku),
+                balance: 0,
+                stock: next_stock,
+              },
+              refunded: change,
+              dispensed: None,
+            })
+          }
+        },
+      }
+    },
+    VendingEvent.CompleteDispense => {
+      match state.mode {
+        VendingMode.Dispensing(sku) => Ok(VendingTransition {
+          state: state with { mode: VendingMode.Idle },
+          refunded: 0,
+          dispensed: Some(sku),
+        }),
+        _ => Err(VendingErr.NotDispensing),
+      }
+    },
+    VendingEvent.Cancel => {
+      match state.mode {
+        VendingMode.Dispensing(s) => Err(VendingErr.BusyDispensing),
+        _ => Ok(VendingTransition {
+          state: state with { mode: VendingMode.Idle, balance: 0 },
+          refunded: state.balance,
+          dispensed: None,
+        }),
+      }
+    },
+  }
+}
+tests {
+  case "full purchase lifecycle with change and out-of-stock rejection" {
+    let s0 = VendingState {
+      mode: VendingMode.Idle,
+      balance: 0,
+      stock: Map.set(map: Map.empty(), key: "cola", value: 1),
+      prices: Map.set(map: Map.empty(), key: "cola", value: 150),
+    }
+    let t1 = match step_vending(state: s0, event: VendingEvent.InsertCoin(200)) {
+      Ok(t) => t,
+      Err(e) => VendingTransition { state: s0, refunded: -1, dispensed: None },
+    }
+    expect t1.state.balance == 200
+    let t2 = match step_vending(state: t1.state, event: VendingEvent.Select("cola")) {
+      Ok(t) => t,
+      Err(e) => VendingTransition { state: s0, refunded: -1, dispensed: None },
+    }
+    expect t2.refunded == 50
+    let t3 = match step_vending(state: t2.state, event: VendingEvent.CompleteDispense) {
+      Ok(t) => t,
+      Err(e) => VendingTransition { state: s0, refunded: -1, dispensed: None },
+    }
+    expect t3.dispensed == Some("cola")
+    expect step_vending(state: t3.state, event: VendingEvent.Select("cola")) == Err(VendingErr.OutOfStock("cola"))
+  }
+}

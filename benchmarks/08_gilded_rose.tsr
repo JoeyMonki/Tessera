@@ -1,0 +1,109 @@
+module bench.gilded_rose
+
+// Benchmark 08 (Classic Refactoring Kata: Gilded Rose):
+// Tame classic tangled business logic using ADTs + exhaustive match + record invariants + property fuzzing
+
+pub type ItemKind = enum {
+  Normal,
+  AgedBrie,
+  Sulfuras,
+  BackstagePass,
+  Conjured,
+}
+
+pub type StockItem = record {
+  name: String,
+  kind: ItemKind,
+  sell_in: Int,
+  quality: Int,
+} where quality >= 0 and quality <= 80
+
+fn clamp_normal_quality(q: Int) -> Int {
+  return clamp(value: q, low: 0, high: 50)
+}
+
+@intent "Advance an item by one day under Gilded Rose rules; postcondition guarantees normal quality stays in [0, 50] and Sulfuras never changes"
+pub fn tick_day(item: StockItem) -> StockItem
+  ensures(next) {
+    match item.kind {
+      ItemKind.Sulfuras => next == item,
+      _ => next.sell_in == item.sell_in - 1
+           and next.quality >= 0
+           and next.quality <= 50,
+    }
+  }
+{
+  let next_sell_in = item.sell_in - 1
+  return match item.kind {
+    ItemKind.Sulfuras => item,
+    ItemKind.AgedBrie => {
+      let delta = if next_sell_in < 0 { 2 } else { 1 }
+      item with {
+        sell_in: next_sell_in,
+        quality: clamp_normal_quality(item.quality + delta),
+      }
+    },
+    ItemKind.BackstagePass => {
+      let next_q = if next_sell_in < 0 {
+        0
+      } else if item.sell_in <= 5 {
+        clamp_normal_quality(item.quality + 3)
+      } else if item.sell_in <= 10 {
+        clamp_normal_quality(item.quality + 2)
+      } else {
+        clamp_normal_quality(item.quality + 1)
+      }
+      item with { sell_in: next_sell_in, quality: next_q }
+    },
+    ItemKind.Conjured => {
+      let drop = if next_sell_in < 0 { 4 } else { 2 }
+      item with {
+        sell_in: next_sell_in,
+        quality: clamp_normal_quality(item.quality - drop),
+      }
+    },
+    ItemKind.Normal => {
+      let drop = if next_sell_in < 0 { 2 } else { 1 }
+      item with {
+        sell_in: next_sell_in,
+        quality: clamp_normal_quality(item.quality - drop),
+      }
+    },
+  }
+}
+tests {
+  case "core rules across all five item kinds before and after expiration" {
+    let normal = StockItem { name: "Elixir", kind: ItemKind.Normal, sell_in: 0, quality: 10 }
+    expect tick_day(normal).quality == 8
+
+    let brie = StockItem { name: "Aged Brie", kind: ItemKind.AgedBrie, sell_in: 1, quality: 49 }
+    expect tick_day(brie).quality == 50
+
+    let pass = StockItem { name: "TAFKAL", kind: ItemKind.BackstagePass, sell_in: 5, quality: 20 }
+    expect tick_day(pass).quality == 23
+
+    let expired_pass = StockItem { name: "TAFKAL", kind: ItemKind.BackstagePass, sell_in: 0, quality: 40 }
+    expect tick_day(expired_pass).quality == 0
+
+    let sulfuras = StockItem { name: "Sulfuras", kind: ItemKind.Sulfuras, sell_in: 0, quality: 80 }
+    expect tick_day(sulfuras) == sulfuras
+
+    let conjured = StockItem { name: "Mana Cake", kind: ItemKind.Conjured, sell_in: 3, quality: 6 }
+    expect tick_day(conjured).quality == 4
+  }
+
+  property "normal and magical items never exceed quality bounds [0, 50] for any initial sell_in and valid quality" (
+    sell_in: Int where sell_in >= -20 and sell_in <= 30,
+    quality: Int where quality >= 0 and quality <= 50,
+  ) {
+    let n = StockItem { name: "N", kind: ItemKind.Normal, sell_in: sell_in, quality: quality }
+    let c = StockItem { name: "C", kind: ItemKind.Conjured, sell_in: sell_in, quality: quality }
+    let p = StockItem { name: "P", kind: ItemKind.BackstagePass, sell_in: sell_in, quality: quality }
+    let b = StockItem { name: "B", kind: ItemKind.AgedBrie, sell_in: sell_in, quality: quality }
+    let _ = tick_day(n)
+    let _ = tick_day(c)
+    let _ = tick_day(p)
+    let _ = tick_day(b)
+    expect true
+  }
+}

@@ -1,0 +1,90 @@
+module bench.rbac
+
+pub effect AuditLog {
+  write(actor: String, action: String, allowed: Bool) -> Unit
+}
+
+pub type Role = enum {
+  Guest,
+  Member,
+  Moderator,
+  Admin,
+}
+
+pub type Action = enum {
+  ReadPublic,
+  ReadPrivate,
+  EditOwn,
+  DeleteAny,
+  GrantRole,
+}
+
+pub type Principal = record {
+  id: String,
+  role: Role,
+  suspended: Bool,
+}
+
+pub type Resource = record {
+  owner_id: String,
+  is_public: Bool,
+}
+
+pub fn can_perform_pure(p: Principal, action: Action, res: Resource) -> Bool {
+  if p.suspended {
+    return false
+  } else {
+    return match action {
+      Action.ReadPublic => res.is_public or p.role != Role.Guest,
+      Action.ReadPrivate => p.role == Role.Admin or p.role == Role.Moderator or p.id == res.owner_id,
+      Action.EditOwn => p.role == Role.Admin or (p.role != Role.Guest and p.id == res.owner_id),
+      Action.DeleteAny => p.role == Role.Admin or p.role == Role.Moderator,
+      Action.GrantRole => p.role == Role.Admin,
+    }
+  }
+}
+
+pub fn is_sensitive(action: Action) -> Bool {
+  return match action {
+    Action.DeleteAny => true,
+    Action.GrantRole => true,
+    _ => false,
+  }
+}
+
+@intent "Authorize an action and emit an audit log entry whenever the action is sensitive"
+pub fn authorize(p: Principal, action: Action, res: Resource) -> Bool
+  uses [AuditLog.write]
+  ensures(allowed) {
+    if is_sensitive(action) { called(AuditLog.write) } else { not called(AuditLog.write) }
+  }
+{
+  let allowed = can_perform_pure(p: p, action: action, res: res)
+  if is_sensitive(action) {
+    let label = match action {
+      Action.DeleteAny => "delete_any",
+      Action.GrantRole => "grant_role",
+      _ => "other",
+    }
+    AuditLog.write(actor: p.id, action: label, allowed: allowed)
+    return allowed
+  } else {
+    return allowed
+  }
+}
+tests {
+  case "enforces role rules, suspension override, and selective audit logging" {
+    mock AuditLog.write => ()
+    let doc = Resource { owner_id: "alice", is_public: false }
+    let alice = Principal { id: "alice", role: Role.Member, suspended: false }
+    let bad_admin = Principal { id: "root", role: Role.Admin, suspended: true }
+    let mod_u = Principal { id: "bob", role: Role.Moderator, suspended: false }
+
+    expect authorize(p: alice, action: Action.EditOwn, res: doc) == true
+    expect_not_called(AuditLog.write)
+
+    expect authorize(p: bad_admin, action: Action.GrantRole, res: doc) == false
+    expect authorize(p: mod_u, action: Action.DeleteAny, res: doc) == true
+    expect_called(AuditLog.write, times: 2)
+  }
+}

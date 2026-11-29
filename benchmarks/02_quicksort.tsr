@@ -1,0 +1,45 @@
+module bench.quicksort
+
+// Benchmark 02 (Rosetta Code): Functional quicksort + sorting invariant contract
+
+@intent "Verify whether an integer list is monotonically non-decreasing"
+pub fn is_sorted(xs: List<Int>) -> Bool {
+  let n = List.len(xs)
+  if n <= 1 {
+    return true
+  }
+  let indices = List.range(start: 0, end: n - 1)
+  return List.all(
+    items: indices,
+    pred: fn(i) => Option.unwrap_or(opt: List.get(list: xs, index: i), default: 0)
+      <= Option.unwrap_or(opt: List.get(list: xs, index: i + 1), default: 0),
+  )
+}
+
+@intent "Functional three-way quicksort: guarantees preserved length and sorted output"
+pub fn quicksort(xs: List<Int>) -> List<Int>
+  ensures(out) {
+    List.len(out) == List.len(xs) and is_sorted(out)
+  }
+{
+  let n = List.len(xs)
+  if n <= 1 {
+    return xs
+  }
+  let pivot = Option.unwrap_or(opt: List.get(list: xs, index: 0), default: 0)
+  let rest = List.slice(list: xs, start: 1, end: n)
+  let less = List.filter(items: rest, pred: fn(x) => x < pivot)
+  let equal = List.push(list: List.filter(items: rest, pred: fn(x) => x == pivot), item: pivot)
+  let greater = List.filter(items: rest, pred: fn(x) => x > pivot)
+  let left_sorted = quicksort(less)
+  let right_sorted = quicksort(greater)
+  return List.concat(a: List.concat(a: left_sorted, b: equal), b: right_sorted)
+}
+tests {
+  case "empty, single-element, reversed, duplicates, and negative numbers" {
+    expect quicksort([]) == []
+    expect quicksort([7]) == [7]
+    expect quicksort([5, 4, 3, 2, 1]) == [1, 2, 3, 4, 5]
+    expect quicksort([3, -1, 4, 1, 5, -9, 2, 6, 5, 3]) == [-9, -1, 1, 2, 3, 3, 4, 5, 5, 6]
+  }
+}

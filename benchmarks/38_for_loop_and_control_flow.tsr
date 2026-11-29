@@ -1,0 +1,42 @@
+module bench.for_control
+
+pub effect Sink {
+  emit(val: Int) -> Result<Unit, String>
+}
+
+@intent "Find first negative number in a 2D matrix using nested `for` loops and early `return`"
+pub fn find_first_negative(grid: List<List<Int>>) -> Option<Int> {
+  for row in grid {
+    for cell in row {
+      if cell < 0 {
+        return Some(cell)
+      }
+    }
+  }
+  return None
+}
+
+@intent "Emit positive elements to Sink, propagating error early via `?` inside a `for` loop"
+pub fn emit_positives(xs: List<Int>) -> Result<Int, String>
+  uses [Sink.emit]
+{
+  for x in xs {
+    if x > 0 {
+      Sink.emit(x)?
+    }
+  }
+  return Ok(len(xs))
+}
+tests {
+  case "nested for early return and ? propagation inside for loop" {
+    expect find_first_negative([[1, 2], [3, -7, -9], [-1]]) == Some(-7)
+    expect find_first_negative([[1, 2], [3, 4]]) == None
+
+    mock Sink.emit(v) => if v == 99 { Err("bad_99") } else { Ok(()) }
+    expect emit_positives([-2, 5, 0, 8]) == Ok(4)
+    expect_called(Sink.emit, times: 2)
+
+    expect emit_positives([1, 99, 3, 4]) == Err("bad_99")
+    expect_called(Sink.emit, times: 4)
+  }
+}

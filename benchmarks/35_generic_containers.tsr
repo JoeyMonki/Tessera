@@ -1,0 +1,64 @@
+module bench.generic_containers
+
+pub type Pair<A, B> = record {
+  first: A,
+  second: B,
+}
+
+pub type Either<L, R> = enum {
+  Left(left: L),
+  Right(right: R),
+}
+
+pub fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+  return Pair { first: p.second, second: p.first }
+}
+
+pub fn map_pair_first<A, B, C>(p: Pair<A, B>, f: Fn(A) -> C) -> Pair<C, B> {
+  return Pair { first: f(p.first), second: p.second }
+}
+
+pub fn map_either<L, R, U>(e: Either<L, R>, f: Fn(R) -> U) -> Either<L, U> {
+  return match e {
+    Either.Left(l) => Either.Left(l),
+    Either.Right(r) => Either.Right(f(r)),
+  }
+}
+
+pub fn zip_pairs<A, B>(xs: List<A>, ys: List<B>) -> List<Pair<A, B>> {
+  let n = min(a: len(xs), b: len(ys))
+  return List.fold(
+    items: List.range(start: 0, end: n),
+    init: [],
+    f: fn(acc, i) => {
+      match List.get(list: xs, index: i) {
+        Some(a) => match List.get(list: ys, index: i) {
+          Some(b) => List.push(list: acc, item: Pair { first: a, second: b }),
+          None => acc,
+        },
+        None => acc,
+      }
+    },
+  )
+}
+
+pub fn exercise_generics() -> Pair<Int, String> {
+  let zipped = zip_pairs(xs: ["a", "bb", "ccc"], ys: [10, 20, 30])
+  let first_p = Option.unwrap_or(
+    opt: List.get(list: zipped, index: 2),
+    default: Pair { first: "", second: 0 },
+  )
+  let swapped = swap_pair(first_p)
+  let mapped = map_pair_first(p: swapped, f: fn(n) => n + 5)
+  let e1: Either<String, Pair<Int, String>> = Either.Right(mapped)
+  let e2 = map_either(e: e1, f: fn(p) => p with { first: p.first * 2 })
+  return match e2 {
+    Either.Right(p) => p,
+    Either.Left(msg) => Pair { first: -1, second: msg },
+  }
+}
+tests {
+  case "multi-param generics, zip, swap, map_either, and record update" {
+    expect exercise_generics() == Pair { first: 70, second: "ccc" }
+  }
+}

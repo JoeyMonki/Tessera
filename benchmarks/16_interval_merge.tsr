@@ -1,0 +1,95 @@
+module bench.intervals
+
+pub type Interval = record {
+  start: Int,
+  end: Int,
+} where start <= end
+
+pub fn insert_sorted_interval(xs: List<Interval>, iv: Interval) -> List<Interval> {
+  if List.is_empty(xs) {
+    return [iv]
+  } else {
+    let head = match List.get(list: xs, index: 0) {
+      Some(h) => h,
+      None => return [iv],
+    }
+    let tail = List.slice(list: xs, start: 1, end: len(xs))
+    if iv.start < head.start or (iv.start == head.start and iv.end <= head.end) {
+      return List.concat(a: [iv], b: xs)
+    } else {
+      return List.concat(a: [head], b: insert_sorted_interval(xs: tail, iv: iv))
+    }
+  }
+}
+
+pub fn sort_intervals(xs: List<Interval>) -> List<Interval> {
+  return List.fold(items: xs, init: [], f: fn(acc, iv) => insert_sorted_interval(xs: acc, iv: iv))
+}
+
+pub fn are_disjoint_sorted(xs: List<Interval>) -> Bool {
+  if len(xs) <= 1 {
+    return true
+  } else {
+    let a = match List.get(list: xs, index: 0) {
+      Some(v) => v,
+      None => return true,
+    }
+    let b = match List.get(list: xs, index: 1) {
+      Some(v) => v,
+      None => return true,
+    }
+    if a.end >= b.start {
+      return false
+    } else {
+      return are_disjoint_sorted(List.slice(list: xs, start: 1, end: len(xs)))
+    }
+  }
+}
+
+@intent "Merge overlapping intervals into strictly disjoint ascending intervals"
+pub fn merge_intervals(xs: List<Interval>) -> List<Interval>
+  ensures(res) {
+    are_disjoint_sorted(res)
+    len(res) <= len(xs)
+  }
+{
+  let sorted = sort_intervals(xs)
+  return List.fold(
+    items: sorted,
+    init: [],
+    f: fn(acc, cur) => {
+      if List.is_empty(acc) {
+        [cur]
+      } else {
+        let last_idx = len(acc) - 1
+        let last = match List.get(list: acc, index: last_idx) {
+          Some(v) => v,
+          None => cur,
+        }
+        if cur.start <= last.end {
+          let merged = Interval { start: last.start, end: max(a: last.end, b: cur.end) }
+          List.push(list: List.slice(list: acc, start: 0, end: last_idx), item: merged)
+        } else {
+          List.push(list: acc, item: cur)
+        }
+      }
+    },
+  )
+}
+tests {
+  case "merges overlapping, touching, and nested intervals" {
+    let res = merge_intervals([
+      Interval { start: 8, end: 10 },
+      Interval { start: 1, end: 3 },
+      Interval { start: 2, end: 6 },
+      Interval { start: 15, end: 18 },
+      Interval { start: 6, end: 7 },
+    ])
+    expect res == [
+      Interval { start: 1, end: 7 },
+      Interval { start: 8, end: 10 },
+      Interval { start: 15, end: 18 },
+    ]
+    expect merge_intervals([]) == []
+  }
+}

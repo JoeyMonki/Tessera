@@ -1,0 +1,66 @@
+module bench.primes
+
+pub fn sieve_step(candidates: List<Int>, limit: Int, acc: List<Int>) -> List<Int> {
+  if List.is_empty(candidates) {
+    return acc
+  } else {
+    let p = match List.get(list: candidates, index: 0) {
+      Some(v) => v,
+      None => return acc,
+    }
+    let rest = List.slice(list: candidates, start: 1, end: len(candidates))
+    if p <= 0 {
+      return acc
+    } else if p * p > limit {
+      return List.concat(a: List.push(list: acc, item: p), b: rest)
+    } else {
+      let filtered = List.filter(items: rest, pred: fn(x) => (x % p) != 0)
+      return sieve_step(candidates: filtered, limit: limit, acc: List.push(list: acc, item: p))
+    }
+  }
+}
+
+@intent "Generate all prime numbers up to `limit` via Sieve of Eratosthenes"
+pub fn primes_up_to(limit: Int where limit >= 0) -> List<Int> {
+  if limit < 2 {
+    return []
+  } else {
+    return sieve_step(candidates: List.range(start: 2, end: limit + 1), limit: limit, acc: [])
+  }
+}
+
+pub fn factor_rec(n: Int where n >= 1, d: Int where d >= 2, acc: List<Int>) -> List<Int> {
+  if n == 1 {
+    return acc
+  } else if d * d > n {
+    return List.push(list: acc, item: n)
+  } else if (n % d) == 0 {
+    return factor_rec(n: n / d, d: d, acc: List.push(list: acc, item: d))
+  } else {
+    return factor_rec(n: n, d: d + 1, acc: acc)
+  }
+}
+
+pub fn list_product(xs: List<Int>) -> Int {
+  return List.fold(items: xs, init: 1, f: fn(acc, x) => acc * x)
+}
+
+@intent "Compute prime factorization whose product equals the input integer"
+pub fn prime_factors(n: Int where n >= 1) -> List<Int>
+  ensures(res) {
+    list_product(res) == n
+  }
+{
+  return factor_rec(n: n, d: 2, acc: [])
+}
+tests {
+  case "sieve and prime factorization" {
+    expect primes_up_to(30) == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+    expect primes_up_to(1) == []
+    expect prime_factors(360) == [2, 2, 2, 3, 3, 5]
+    expect prime_factors(97) == [97]
+  }
+  property "product of prime factors always reconstructs n" (n: Int where n >= 1 and n <= 500) {
+    expect list_product(prime_factors(n)) == n
+  }
+}

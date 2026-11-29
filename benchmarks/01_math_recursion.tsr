@@ -1,0 +1,101 @@
+module bench.math_recursion
+
+// Benchmark 01 (Exercism + Rosetta Code):
+// Collatz conjecture steps + Euclidean GCD + fast exponentiation + mutually recursive is_even / is_odd
+
+@intent "Exercism Collatz Conjecture: compute the number of steps for positive integer n to reach 1"
+pub fn collatz_steps(n: Int where n > 0) -> Int
+  ensures(steps) {
+    steps >= 0
+  }
+{
+  if n == 1 {
+    return 0
+  }
+  if n % 2 == 0 {
+    return 1 + collatz_steps(n / 2)
+  }
+  return 1 + collatz_steps(3 * n + 1)
+}
+tests {
+  case "Exercism canonical cases" {
+    expect collatz_steps(1) == 0
+    expect collatz_steps(16) == 4
+    expect collatz_steps(12) == 9
+    expect collatz_steps(1000000) == 152
+  }
+  property "Collatz steps are non-negative for any positive integer" (n: Int where n >= 1 and n <= 500) {
+    expect collatz_steps(n) >= 0
+  }
+}
+
+@intent "Rosetta Code Euclidean GCD: greatest common divisor of non-negative integers"
+pub fn gcd(a: Int where a >= 0, b: Int where b >= 0) -> Int
+  ensures(g) {
+    g >= 0
+  }
+{
+  if b == 0 {
+    return a
+  }
+  return gcd(a: b, b: a % b)
+}
+tests {
+  case "GCD classic cases and commutativity" {
+    expect gcd(a: 48, b: 18) == 6
+    expect gcd(a: 18, b: 48) == 6
+    expect gcd(a: 101, b: 103) == 1
+    expect gcd(a: 0, b: 25) == 25
+  }
+  property "GCD is commutative and divides both inputs" (
+    a: Int where a >= 1 and a <= 500,
+    b: Int where b >= 1 and b <= 500,
+  ) {
+    let g = gcd(a: a, b: b)
+    expect g > 0 and g == gcd(a: b, b: a) and a % g == 0 and b % g == 0
+  }
+}
+
+@intent "Fast exponentiation: compute base^exp in O(log exp) time"
+pub fn fast_pow(base: Int, exp: Int where exp >= 0) -> Int {
+  if exp == 0 {
+    return 1
+  }
+  if exp % 2 == 0 {
+    let half = fast_pow(base: base, exp: exp / 2)
+    return half * half
+  }
+  return base * fast_pow(base: base, exp: exp - 1)
+}
+tests {
+  case "fast_pow boundary and regular cases" {
+    expect fast_pow(base: 2, exp: 0) == 1
+    expect fast_pow(base: 2, exp: 10) == 1024
+    expect fast_pow(base: 3, exp: 5) == 243
+    expect fast_pow(base: -2, exp: 3) == -8
+  }
+}
+
+@intent "Mutual recursion test: is_even and is_odd calling each other"
+pub fn is_even(n: Int where n >= 0) -> Bool {
+  if n == 0 {
+    return true
+  }
+  return is_odd(n - 1)
+}
+
+pub fn is_odd(n: Int where n >= 0) -> Bool {
+  if n == 0 {
+    return false
+  }
+  return is_even(n - 1)
+}
+tests {
+  case "mutually recursive parity checks" {
+    expect is_even(0) == true
+    expect is_odd(0) == false
+    expect is_even(42) == true
+    expect is_odd(43) == true
+    expect is_even(17) == false
+  }
+}

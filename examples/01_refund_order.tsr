@@ -1,0 +1,165 @@
+module billing.refund
+
+// Golden Example 1: Order Refund
+// Showcases: nominal newtypes, refinement predicates, fine-grained effect declarations, trace-aware postconditions, mandatory named arguments, deterministic mock tests
+
+pub type OrderId = newtype String where len(self) > 0
+pub type ChargeId = newtype String where len(self) > 0
+pub type TxId = newtype String where len(self) > 0
+
+pub type OrderStatus = enum {
+  Pending,
+  Paid,
+  Cancelled,
+}
+
+pub type Order = record {
+  id: OrderId,
+  charge_id: ChargeId,
+  status: OrderStatus,
+  paid_cents: Int,
+  refunded_cents: Int,
+} where paid_cents >= 0 and refunded_cents >= 0 and refunded_cents <= paid_cents
+
+pub type RefundReceipt = record {
+  tx_id: TxId,
+  refunded_cents: Int,
+  remaining_cents: Int,
+} where refunded_cents > 0 and remaining_cents >= 0
+
+pub type RefundError = enum {
+  OrderNotFound(id: OrderId),
+  NotPaid(current: OrderStatus),
+  ExceedsBalance(requested: Int, available: Int),
+  GatewayFailed(reason: String),
+  DbWriteFailed(reason: String),
+}
+
+pub effect Db {
+  get_order(id: OrderId) -> Result<Order, String>
+  record_refund(order_id: OrderId, amount_cents: Int, tx_id: TxId) -> Result<Unit, String>
+}
+
+pub effect PaymentGateway {
+  refund(charge_id: ChargeId, amount_cents: Int) -> Result<TxId, String>
+}
+
+pub effect AuditLog {
+  emit_refund(order_id: OrderId, amount_cents: Int, tx_id: TxId) -> Unit
+}
+
+@intent "Execute a partial or full refund for a paid order; strictly prevent over-refunds and never pollute the ledger or audit log on failure"
+pub fn refund_order(
+  order_id: OrderId,
+  amount_cents: Int where amount_cents > 0,
+) -> Result<RefundReceipt, RefundError>
+  uses [Db.get_order, Db.record_refund, PaymentGateway.refund, AuditLog.emit_refund]
+  ensures(res) {
+    match res {
+      Ok(receipt) => receipt.refunded_cents == amount_cents
+                     and receipt.remaining_cents >= 0
+                     and called(PaymentGateway.refund)
+                     and called(Db.record_refund)
+                     and called(AuditLog.emit_refund),
+      Err(err) => match err {
+        RefundError.DbWriteFailed(_) => not called(AuditLog.emit_refund),
+        _ => not called(Db.record_refund) and not called(AuditLog.emit_refund),
+      },
+    }
+  }
+{
+  let order = match Db.get_order(order_id) {
+    Ok(o) => o,
+    Err(_) => return Err(RefundError.OrderNotFound(order_id)),
+  }
+
+  if order.status != OrderStatus.Paid {
+    return Err(RefundError.NotPaid(order.status))
+  }
+
+  let available = order.paid_cents - order.refunded_cents
+  if amount_cents > available {
+    return Err(RefundError.ExceedsBalance(requested: amount_cents, available: available))
+  }
+
+  let tx_id = match PaymentGateway.refund(charge_id: order.charge_id, amount_cents: amount_cents) {
+    Ok(id) => id,
+    Err(reason) => return Err(RefundError.GatewayFailed(reason)),
+  }
+
+  let remaining = available - amount_cents
+
+  match Db.record_refund(order_id: order_id, amount_cents: amount_cents, tx_id: tx_id) {
+    Ok(_) => (),
+    Err(reason) => return Err(RefundError.DbWriteFailed(reason)),
+  }
+
+  AuditLog.emit_refund(order_id: order_id, amount_cents: amount_cents, tx_id: tx_id)
+
+  return Ok(RefundReceipt {
+    tx_id: tx_id,
+    refunded_cents: amount_cents,
+    remaining_cents: remaining,
+  })
+}
+tests {
+  case "partial refund succeeds and records ledger and audit log" {
+    let oid = OrderId("ord_100")
+    let cid = ChargeId("chg_100")
+    let tx = TxId("tx_999")
+    mock Db.get_order => Ok(Order {
+      id: oid,
+      charge_id: cid,
+      status: OrderStatus.Paid,
+      paid_cents: 1000,
+      refunded_cents: 200,
+    })
+    mock PaymentGateway.refund => Ok(tx)
+    mock Db.record_refund => Ok(())
+    mock AuditLog.emit_refund => ()
+
+    let res = refund_order(order_id: oid, amount_cents: 300)
+    expect res == Ok(RefundReceipt {
+      tx_id: tx,
+      refunded_cents: 300,
+      remaining_cents: 500,
+    })
+    expect_called(PaymentGateway.refund, times: 1)
+    expect_called(Db.record_refund, times: 1)
+    expect_called(AuditLog.emit_refund, times: 1)
+  }
+
+  case "over-refund is rejected without calling payment gateway or DB write" {
+    let oid = OrderId("ord_101")
+    mock Db.get_order => Ok(Order {
+      id: oid,
+      charge_id: ChargeId("chg_101"),
+      status: OrderStatus.Paid,
+      paid_cents: 1000,
+      refunded_cents: 700,
+    })
+
+    let res = refund_order(order_id: oid, amount_cents: 400)
+    expect res == Err(RefundError.ExceedsBalance(requested: 400, available: 300))
+    expect_not_called(PaymentGateway.refund)
+    expect_not_called(Db.record_refund)
+    expect_not_called(AuditLog.emit_refund)
+  }
+
+  case "payment gateway rejection never writes a refund record" {
+    let oid = OrderId("ord_102")
+    mock Db.get_order => Ok(Order {
+      id: oid,
+      charge_id: ChargeId("chg_102"),
+      status: OrderStatus.Paid,
+      paid_cents: 500,
+      refunded_cents: 0,
+    })
+    mock PaymentGateway.refund => Err("insufficient_merchant_funds")
+
+    let res = refund_order(order_id: oid, amount_cents: 500)
+    expect res == Err(RefundError.GatewayFailed("insufficient_merchant_funds"))
+    expect_not_called(Db.record_refund)
+    expect_not_called(AuditLog.emit_refund)
+  }
+}

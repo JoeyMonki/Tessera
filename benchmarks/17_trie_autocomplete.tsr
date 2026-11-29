@@ -1,0 +1,63 @@
+module bench.trie
+
+// Recursive record containing `Map<String, TrieNode>`!
+pub type TrieNode = record {
+  is_end: Bool,
+  children: Map<String, TrieNode>,
+}
+
+pub fn trie_empty() -> TrieNode {
+  return TrieNode { is_end: false, children: Map.empty() }
+}
+
+pub fn trie_insert_chars(node: TrieNode, chars: List<String>, idx: Int) -> TrieNode {
+  if idx >= len(chars) {
+    return node with { is_end: true }
+  } else {
+    let ch = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+    let child = Option.unwrap_or(opt: Map.get(map: node.children, key: ch), default: trie_empty())
+    let updated_child = trie_insert_chars(node: child, chars: chars, idx: idx + 1)
+    return node with { children: Map.set(map: node.children, key: ch, value: updated_child) }
+  }
+}
+
+pub fn trie_insert(root: TrieNode, word: String) -> TrieNode {
+  return trie_insert_chars(node: root, chars: String.chars(word), idx: 0)
+}
+
+pub fn trie_find_node(node: TrieNode, chars: List<String>, idx: Int) -> Option<TrieNode> {
+  if idx >= len(chars) {
+    return Some(node)
+  } else {
+    let ch = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+    match Map.get(map: node.children, key: ch) {
+      Some(child) => return trie_find_node(node: child, chars: chars, idx: idx + 1),
+      None => return None,
+    }
+  }
+}
+
+pub fn trie_contains(root: TrieNode, word: String) -> Bool {
+  return match trie_find_node(node: root, chars: String.chars(word), idx: 0) {
+    Some(n) => n.is_end,
+    None => false,
+  }
+}
+
+pub fn trie_starts_with(root: TrieNode, prefix: String) -> Bool {
+  return Option.is_some(trie_find_node(node: root, chars: String.chars(prefix), idx: 0))
+}
+tests {
+  case "trie insert, exact match, and prefix search" {
+    let t0 = trie_empty()
+    let t1 = trie_insert(root: t0, word: "apple")
+    let t2 = trie_insert(root: t1, word: "app")
+    let t3 = trie_insert(root: t2, word: "apply")
+    let t4 = trie_insert(root: t3, word: "banana")
+    expect trie_contains(root: t4, word: "app") == true
+    expect trie_contains(root: t4, word: "apple") == true
+    expect trie_contains(root: t4, word: "appl") == false
+    expect trie_starts_with(root: t4, prefix: "appl") == true
+    expect trie_starts_with(root: t4, prefix: "cat") == false
+  }
+}

@@ -1,0 +1,111 @@
+module hub.pricing
+
+import hub.models.{ CartLine, Page, Sku }
+
+// Pure computation layer: showcases lambdas, List.filter/map/fold/all/join, immutable Map<Sku, Int>, and generic functions
+
+@intent "Generic pagination constructor: build an immutable Page<T> for any item list"
+pub fn make_page<T>(items: List<T>, total: Int where total >= 0) -> Page<T> {
+  let count = List.len(items)
+  return Page {
+    items: items,
+    total: total,
+    has_more: count < total,
+  }
+}
+tests {
+  case "generic Page<Int> infers type and computes has_more accurately" {
+    let p = make_page(items: [10, 20], total: 5)
+    expect p.total == 5
+    expect p.has_more == true
+    expect List.len(p.items) == 2
+  }
+}
+
+@intent "Filter active items and compute cart subtotal using lambdas and fold"
+pub fn compute_active_subtotal(lines: List<CartLine>) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  let active = List.filter(items: lines, pred: fn(l) => l.active)
+  let subtotals = List.map(items: active, f: fn(l) => l.unit_price_cents * l.qty)
+  let total = List.fold(items: subtotals, init: 0, f: fn(acc, x) => acc + x)
+  return max(a: 0, b: total)
+}
+tests {
+  case "filters out inactive lines and sums active subtotals" {
+    let lines = [
+      CartLine { sku: Sku("BOOK-1"), unit_price_cents: 1500, qty: 2, active: true },
+      CartLine { sku: Sku("OLD-9"), unit_price_cents: 9900, qty: 1, active: false },
+      CartLine { sku: Sku("PEN-2"), unit_price_cents: 250, qty: 4, active: true },
+    ]
+    expect compute_active_subtotal(lines) == 4000
+  }
+}
+
+@intent "Verify all active cart lines have sufficient inventory in an immutable Map<Sku, Int>"
+pub fn all_in_stock(lines: List<CartLine>, stock: Map<Sku, Int>) -> Bool {
+  let active = List.filter(items: lines, pred: fn(l) => l.active)
+  return List.all(
+    items: active,
+    pred: fn(l) => Option.unwrap_or(opt: Map.get(map: stock, key: l.sku), default: 0) >= l.qty,
+  )
+}
+tests {
+  case "checks stock accurately using nominal newtype Sku as Map key" {
+    let s0 = Map.empty()
+    let s1 = Map.set(map: s0, key: Sku("BOOK-1"), value: 5)
+    let s2 = Map.set(map: s1, key: Sku("PEN-2"), value: 3)
+    let lines = [
+      CartLine { sku: Sku("BOOK-1"), unit_price_cents: 1500, qty: 2, active: true },
+      CartLine { sku: Sku("PEN-2"), unit_price_cents: 250, qty: 3, active: true },
+    ]
+    expect all_in_stock(lines: lines, stock: s2) == true
+    expect Map.len(s2) == 2
+
+    let low = Map.set(map: s2, key: Sku("PEN-2"), value: 1)
+    expect all_in_stock(lines: lines, stock: low) == false
+  }
+}
+
+@intent "Compute discounted payable amount clamped to [0, subtotal] (Tier 2 statically proves non-negativity)"
+pub fn apply_coupon_percent(
+  subtotal_cents: Int where subtotal_cents >= 0,
+  percent_off: Int where percent_off >= 0 and percent_off <= 100,
+) -> Int
+  ensures(payable) {
+    payable >= 0 and payable <= subtotal_cents
+  }
+{
+  let discount = (subtotal_cents * percent_off) / 100
+  let clamped = clamp(value: subtotal_cents - discount, low: 0, high: subtotal_cents)
+  return clamped
+}
+tests {
+  property "payable amount stays strictly within [0, subtotal] for any amount and percent discount" (
+    sub: Int where sub >= 0 and sub <= 100000,
+    pct: Int where pct >= 0 and pct <= 100,
+  ) {
+    let p = apply_coupon_percent(subtotal_cents: sub, percent_off: pct)
+    expect p >= 0 and p <= sub
+  }
+}
+
+@intent "Join active SKU codes into a comma-separated audit summary string"
+pub fn summarize_skus(lines: List<CartLine>) -> String {
+  let active = List.filter(items: lines, pred: fn(l) => l.active)
+  let names = List.map(items: active, f: fn(l) => l.sku.value)
+  return List.join(items: names, sep: ",")
+}
+tests {
+  case "joins active SKUs and splits back cleanly" {
+    let lines = [
+      CartLine { sku: Sku("A1"), unit_price_cents: 100, qty: 1, active: true },
+      CartLine { sku: Sku("B2"), unit_price_cents: 200, qty: 1, active: true },
+    ]
+    let summary = summarize_skus(lines)
+    expect summary == "A1,B2"
+    expect List.len(String.split(text: summary, sep: ",")) == 2
+  }
+}

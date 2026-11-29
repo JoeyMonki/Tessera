@@ -1,0 +1,122 @@
+module ledger.service
+
+import ledger.types.{ Account, AccountId, AccountStatus, LedgerError, TransferId, TransferReceipt }
+import ledger.effects.{ AccountStore, Clock, EventBus }
+import ledger.rules.{ calculate_fee_cents, format_receipt_tag, validate_transfer }
+
+// Service orchestration layer: cross-module pure rules + zero-coloring parallel account loads + atomic failure contract
+
+@intent "Execute an atomic double-entry transfer: load both accounts in parallel, compute fee, persist atomically, and publish event; never emit dirty events on failure"
+pub fn transfer_funds(
+  from_id: AccountId,
+  to_id: AccountId,
+  amount_cents: Int where amount_cents > 0,
+) -> Result<TransferReceipt, LedgerError>
+  uses [AccountStore.load, AccountStore.save_pair, Clock.now_ms, EventBus.publish_transfer]
+  ensures(res) {
+    match res {
+      Ok(r) => r.amount_cents == amount_cents
+               and r.fee_cents >= 10
+               and called(AccountStore.save_pair)
+               and called(EventBus.publish_transfer),
+      Err(err) => match err {
+        LedgerError.StoreFailed(_) => not called(EventBus.publish_transfer),
+        _ => not called(AccountStore.save_pair) and not called(EventBus.publish_transfer),
+      },
+    }
+  }
+{
+  if from_id == to_id {
+    return Err(LedgerError.SameAccount(from_id))
+  }
+
+  let loaded = parallel {
+    from_res: AccountStore.load(from_id),
+    to_res: AccountStore.load(to_id),
+  }
+
+  let from_acc = match loaded.from_res {
+    Ok(a) => a,
+    Err(_) => return Err(LedgerError.AccountNotFound(from_id)),
+  }
+  let to_acc = match loaded.to_res {
+    Ok(a) => a,
+    Err(_) => return Err(LedgerError.AccountNotFound(to_id)),
+  }
+
+  let fee = calculate_fee_cents(amount_cents)
+  let total_debit = match validate_transfer(
+    from_acc: from_acc,
+    to_acc: to_acc,
+    amount_cents: amount_cents,
+    fee_cents: fee,
+  ) {
+    Ok(d) => d,
+    Err(e) => return Err(e),
+  }
+
+  let next_from = from_acc with { balance_cents: from_acc.balance_cents - total_debit }
+  let next_to = to_acc with { balance_cents: to_acc.balance_cents + amount_cents }
+
+  let tx_id = match AccountStore.save_pair(from_acc: next_from, to_acc: next_to) {
+    Ok(id) => id,
+    Err(reason) => return Err(LedgerError.StoreFailed(reason)),
+  }
+
+  let now = Clock.now_ms()
+  let tag = format_receipt_tag(from_id: from_id, to_id: to_id, amount_cents: amount_cents)
+  EventBus.publish_transfer(transfer_id: tx_id, tag: tag)
+
+  return Ok(TransferReceipt {
+    transfer_id: tx_id,
+    from_id: from_id,
+    to_id: to_id,
+    amount_cents: amount_cents,
+    fee_cents: fee,
+    tag: tag,
+    timestamp_ms: now,
+  })
+}
+tests {
+  case "successful transfer deducts principal plus fee and emits event" {
+    let alice = AccountId("alice")
+    let bob = AccountId("bob")
+    mock AccountStore.load(id) => if id == alice {
+      Ok(Account { id: alice, owner: "Alice", status: AccountStatus.Active, balance_cents: 10000 })
+    } else {
+      Ok(Account { id: bob, owner: "Bob", status: AccountStatus.Active, balance_cents: 2000 })
+    }
+    mock AccountStore.save_pair => Ok(TransferId("tx_42"))
+    mock Clock.now_ms => 1700000000
+    mock EventBus.publish_transfer => ()
+
+    let res = transfer_funds(from_id: alice, to_id: bob, amount_cents: 2500)
+    expect res == Ok(TransferReceipt {
+      transfer_id: TransferId("tx_42"),
+      from_id: alice,
+      to_id: bob,
+      amount_cents: 2500,
+      fee_cents: 25,
+      tag: "TX:ALICE->BOB:2500",
+      timestamp_ms: 1700000000,
+    })
+    expect_called(AccountStore.load, times: 2)
+    expect_called(AccountStore.save_pair, times: 1)
+    expect_called(EventBus.publish_transfer, times: 1)
+  }
+
+  case "insufficient funds never writes ledger or publishes event" {
+    let alice = AccountId("alice")
+    let bob = AccountId("bob")
+    mock AccountStore.load(id) => if id == alice {
+      Ok(Account { id: alice, owner: "Alice", status: AccountStatus.Active, balance_cents: 100 })
+    } else {
+      Ok(Account { id: bob, owner: "Bob", status: AccountStatus.Active, balance_cents: 0 })
+    }
+
+    let res = transfer_funds(from_id: alice, to_id: bob, amount_cents: 100)
+    expect res == Err(LedgerError.InsufficientFunds(available: 100, required: 110))
+    expect_not_called(AccountStore.save_pair)
+    expect_not_called(EventBus.publish_transfer)
+  }
+}

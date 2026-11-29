@@ -1,0 +1,96 @@
+module bench.lru_cache
+
+// Benchmark 09 (Data Structures):
+// Purely functional immutable LRU cache: record invariants lock `List.len(order) <= capacity` and `Map.len(data) == List.len(order)`
+
+pub type LruCache = record {
+  capacity: Int,
+  order: List<String>,
+  data: Map<String, Int>,
+} where capacity > 0
+  and List.len(order) <= capacity
+  and Map.len(data) == List.len(order)
+
+pub type GetResult = record {
+  value: Option<Int>,
+  cache: LruCache,
+}
+
+@intent "Create an empty LRU cache with the given capacity"
+pub fn lru_new(capacity: Int where capacity > 0) -> LruCache {
+  return LruCache {
+    capacity: capacity,
+    order: [],
+    data: Map.empty(),
+  }
+}
+
+fn touch_key(order: List<String>, key: String) -> List<String> {
+  let without = List.filter(items: order, pred: fn(k) => k != key)
+  return List.push(list: without, item: key)
+}
+
+@intent "Look up a key and refresh its most-recently-used position"
+pub fn lru_get(cache: LruCache, key: String) -> GetResult {
+  return match Map.get(map: cache.data, key: key) {
+    Some(v) => GetResult {
+      value: Some(v),
+      cache: cache with { order: touch_key(order: cache.order, key: key) },
+    },
+    None => GetResult { value: None, cache: cache },
+  }
+}
+
+@intent "Insert or update a key-value pair; evicts the least-recently-used head key when full while maintaining capacity invariants"
+pub fn lru_put(cache: LruCache, key: String, value: Int) -> LruCache
+  ensures(next) {
+    List.len(next.order) <= cache.capacity
+    and Map.get(map: next.data, key: key) == Some(value)
+  }
+{
+  if Map.has(map: cache.data, key: key) {
+    return LruCache {
+      capacity: cache.capacity,
+      order: touch_key(order: cache.order, key: key),
+      data: Map.set(map: cache.data, key: key, value: value),
+    }
+  }
+
+  let cur_len = List.len(cache.order)
+  if cur_len < cache.capacity {
+    return LruCache {
+      capacity: cache.capacity,
+      order: List.push(list: cache.order, item: key),
+      data: Map.set(map: cache.data, key: key, value: value),
+    }
+  }
+
+  let oldest = Option.unwrap_or(opt: List.get(list: cache.order, index: 0), default: "")
+  let trimmed_order = List.slice(list: cache.order, start: 1, end: cur_len)
+  let trimmed_data = Map.remove(map: cache.data, key: oldest)
+  return LruCache {
+    capacity: cache.capacity,
+    order: List.push(list: trimmed_order, item: key),
+    data: Map.set(map: trimmed_data, key: key, value: value),
+  }
+}
+tests {
+  case "classic LeetCode 146 LRU eviction sequence" {
+    let c0 = lru_new(2)
+    let c1 = lru_put(cache: c0, key: "a", value: 1)
+    let c2 = lru_put(cache: c1, key: "b", value: 2)
+    let g1 = lru_get(cache: c2, key: "a")
+    expect g1.value == Some(1)
+
+    // Inserting c should evict least-recently-used b (since a was just accessed)
+    let c3 = lru_put(cache: g1.cache, key: "c", value: 3)
+    expect lru_get(cache: c3, key: "b").value == None
+    expect lru_get(cache: c3, key: "a").value == Some(1)
+    expect lru_get(cache: c3, key: "c").value == Some(3)
+
+    // Overwriting existing key a must not trigger eviction
+    let c4 = lru_put(cache: c3, key: "a", value: 100)
+    expect lru_get(cache: c4, key: "a").value == Some(100)
+    expect lru_get(cache: c4, key: "c").value == Some(3)
+  }
+}

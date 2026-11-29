@@ -1,0 +1,80 @@
+module bench.graph_bfs
+
+pub type QueueItem = record {
+  node: String,
+  dist: Int,
+} where dist >= 0
+
+pub fn bfs_loop(
+  graph: Map<String, List<String>>,
+  goal: String,
+  queue: List<QueueItem>,
+  visited: Map<String, Bool>,
+) -> Option<Int> {
+  if List.is_empty(queue) {
+    return None
+  } else {
+    let head = match List.get(list: queue, index: 0) {
+      Some(item) => item,
+      None => return None,
+    }
+    let rest_q = List.slice(list: queue, start: 1, end: len(queue))
+    if head.node == goal {
+      return Some(head.dist)
+    } else {
+      let neighbors = Option.unwrap_or(
+        opt: Map.get(map: graph, key: head.node),
+        default: [],
+      )
+      let next_state = List.fold(
+        items: neighbors,
+        init: BfsStep { queue: rest_q, visited: visited },
+        f: fn(st, nb) => {
+          if Map.has(map: st.visited, key: nb) {
+            st
+          } else {
+            BfsStep {
+              queue: List.push(list: st.queue, item: QueueItem { node: nb, dist: head.dist + 1 }),
+              visited: Map.set(map: st.visited, key: nb, value: true),
+            }
+          }
+        },
+      )
+      return bfs_loop(
+        graph: graph,
+        goal: goal,
+        queue: next_state.queue,
+        visited: next_state.visited,
+      )
+    }
+  }
+}
+
+pub type BfsStep = record {
+  queue: List<QueueItem>,
+  visited: Map<String, Bool>,
+}
+
+@intent "Find shortest unweighted path distance in a directed graph using BFS"
+pub fn shortest_path(
+  graph: Map<String, List<String>>,
+  start: String,
+  goal: String,
+) -> Option<Int> {
+  let init_q = [QueueItem { node: start, dist: 0 }]
+  let init_v = Map.set(map: Map.empty(), key: start, value: true)
+  return bfs_loop(graph: graph, goal: goal, queue: init_q, visited: init_v)
+}
+tests {
+  case "finds shortest path in cyclic graph and None when unreachable" {
+    let g0: Map<String, List<String>> = Map.empty()
+    let g1 = Map.set(map: g0, key: "A", value: ["B", "C"])
+    let g2 = Map.set(map: g1, key: "B", value: ["D", "A"])
+    let g3 = Map.set(map: g2, key: "C", value: ["E"])
+    let g4 = Map.set(map: g3, key: "D", value: ["E"])
+    let g5 = Map.set(map: g4, key: "E", value: ["F"])
+    expect shortest_path(graph: g5, start: "A", goal: "F") == Some(3)
+    expect shortest_path(graph: g5, start: "A", goal: "A") == Some(0)
+    expect shortest_path(graph: g5, start: "F", goal: "A") == None
+  }
+}

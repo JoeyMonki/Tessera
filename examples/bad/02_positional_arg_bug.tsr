@@ -1,0 +1,13 @@
+module demo.positional_arg
+
+// Negative Example 2: Calling a multi-parameter function positionally (easy to swap from/to)
+// Tessera catches this and reports E0205_NAMED_ARG_REQUIRED with a suggested fix.
+
+pub fn transfer(from_account: String, to_account: String, amount: Int) -> Int {
+  return amount
+}
+
+pub fn run() -> Int {
+  // BUG: multi-parameter call without named arguments
+  return transfer("alice", "bob", 100)
+}

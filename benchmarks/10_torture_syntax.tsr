@@ -1,0 +1,67 @@
+module bench.torture_syntax
+
+// Benchmark 10 (Syntax & Semantics Torture Suite):
+// Stress-tests variable shadowing, truncating negative division/modulo, deeply nested match/if, closures over shadowed bindings, and generic recursion
+
+pub type Node<T> = enum {
+  Empty,
+  Leaf(v: T),
+  Pair(a: T, b: T),
+}
+
+@intent "Stress-test multi-level variable shadowing and lexical closure capture at definition site"
+pub fn shadowing_and_closures() -> Int {
+  let x = 10
+  let f1 = fn(k: Int) => k + x
+  let x = 100
+  let f2 = fn(k: Int) => k + x
+  // f1 must capture the older x=10 while f2 captures the newer x=100
+  return f1(1) + f2(2)
+}
+
+@intent "Stress-test negative integer division and modulo semantics (truncating toward zero, matching Rust and JS Math.trunc)"
+pub fn negative_div_mod() -> List<Int> {
+  return [
+    -7 / 2,
+    7 / -2,
+    -7 / -2,
+    -7 % 2,
+    7 % -2,
+    -7 % -2,
+  ]
+}
+
+@intent "Stress-test deeply nested if + match + generic enum + block expressions"
+pub fn nested_control_torture(node: Node<Int>, flag: Bool) -> Int {
+  let base = match node {
+    Node.Empty => if flag { 1 } else { 2 },
+    Node.Leaf(v) => {
+      let doubled = v * 2
+      if doubled > 10 {
+        doubled - 5
+      } else {
+        doubled + 5
+      }
+    },
+    Node.Pair(a, b) => match a > b {
+      true => a - b,
+      false => b - a,
+    },
+  }
+  return base * 10
+}
+tests {
+  case "lexical closures capture shadowed outer bindings" {
+    expect shadowing_and_closures() == 113
+  }
+  case "negative integer division and modulo truncate toward zero" {
+    expect negative_div_mod() == [-3, -3, 3, -1, 1, -1]
+  }
+  case "deeply nested control flow with generic enum" {
+    expect nested_control_torture(node: Node.Empty, flag: true) == 10
+    expect nested_control_torture(node: Node.Empty, flag: false) == 20
+    expect nested_control_torture(node: Node.Leaf(4), flag: false) == 130
+    expect nested_control_torture(node: Node.Leaf(8), flag: false) == 110
+    expect nested_control_torture(node: Node.Pair(a: 3, b: 9), flag: true) == 60
+  }
+}

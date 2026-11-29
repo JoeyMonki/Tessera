@@ -1,0 +1,287 @@
+module bench.json_parser
+
+// Benchmark 41 (Recursive-Descent JSON Parser & Serializer — inspired by nst/JSONTestSuite):
+// Stress-tests recursive ADTs (JsonVal), mutually recursive parsing (value <-> array <-> object),
+// string escapes & Unicode, structural Map equality (==), Result + `?` propagation, and malformed input rejection
+
+pub type JsonVal = enum {
+  JNull,
+  JBool(v: Bool),
+  JInt(v: Int),
+  JStr(v: String),
+  JArr(items: List<JsonVal>),
+  JObj(fields: Map<String, JsonVal>),
+}
+
+pub type JsonError = enum {
+  UnexpectedEof,
+  UnexpectedChar(ch: String, pos: Int),
+  UnterminatedString(pos: Int),
+  InvalidEscape(ch: String, pos: Int),
+  InvalidLiteral(pos: Int),
+  InvalidNumber(raw: String, pos: Int),
+  TrailingContent(pos: Int),
+}
+
+pub type ParseStep = record {
+  val: JsonVal,
+  next: Int,
+}
+
+pub type StrStep = record {
+  text: String,
+  next: Int,
+}
+
+fn char_at(chars: List<String>, idx: Int) -> Option<String> {
+  return List.get(list: chars, index: idx)
+}
+
+fn is_ws(c: String) -> Bool {
+  return c == " " or c == "\t" or c == "\n" or c == "\r"
+}
+
+fn skip_ws(chars: List<String>, idx: Int) -> Int {
+  return match char_at(chars: chars, idx: idx) {
+    Some(c) => if is_ws(c) {
+      skip_ws(chars: chars, idx: idx + 1)
+    } else {
+      idx
+    },
+    None => idx,
+  }
+}
+
+fn is_digit(c: String) -> Bool {
+  return c == "0" or c == "1" or c == "2" or c == "3" or c == "4"
+    or c == "5" or c == "6" or c == "7" or c == "8" or c == "9"
+}
+
+fn match_word(chars: List<String>, idx: Int, word: List<String>, wi: Int) -> Bool {
+  if wi >= List.len(word) {
+    return true
+  }
+  return match char_at(chars: chars, idx: idx) {
+    Some(c) => {
+      let expected = Option.unwrap_or(opt: List.get(list: word, index: wi), default: "")
+      if c == expected {
+        match_word(chars: chars, idx: idx + 1, word: word, wi: wi + 1)
+      } else {
+        false
+      }
+    },
+    None => false,
+  }
+}
+
+fn parse_string_rec(chars: List<String>, idx: Int, acc: String, start_pos: Int) -> Result<StrStep, JsonError> {
+  return match char_at(chars: chars, idx: idx) {
+    None => Err(JsonError.UnterminatedString(start_pos)),
+    Some(c) => if c == "\"" {
+      Ok(StrStep { text: acc, next: idx + 1 })
+    } else if c == "\\" {
+      match char_at(chars: chars, idx: idx + 1) {
+        None => Err(JsonError.UnterminatedString(start_pos)),
+        Some(esc) => {
+          let decoded = match esc {
+            "\"" => "\"",
+            "\\" => "\\",
+            "/" => "/",
+            "n" => "\n",
+            "t" => "\t",
+            "r" => "\r",
+            _ => return Err(JsonError.InvalidEscape(ch: esc, pos: idx + 1)),
+          }
+          parse_string_rec(chars: chars, idx: idx + 2, acc: acc + decoded, start_pos: start_pos)
+        },
+      }
+    } else {
+      parse_string_rec(chars: chars, idx: idx + 1, acc: acc + c, start_pos: start_pos)
+    },
+  }
+}
+
+fn parse_string(chars: List<String>, idx: Int) -> Result<StrStep, JsonError> {
+  return match char_at(chars: chars, idx: idx) {
+    Some(c) => if c == "\"" {
+      parse_string_rec(chars: chars, idx: idx + 1, acc: "", start_pos: idx)
+    } else {
+      Err(JsonError.UnexpectedChar(ch: c, pos: idx))
+    },
+    None => Err(JsonError.UnexpectedEof),
+  }
+}
+
+fn collect_digits(chars: List<String>, idx: Int, acc: String) -> StrStep {
+  return match char_at(chars: chars, idx: idx) {
+    Some(c) => if is_digit(c) {
+      collect_digits(chars: chars, idx: idx + 1, acc: acc + c)
+    } else {
+      StrStep { text: acc, next: idx }
+    },
+    None => StrStep { text: acc, next: idx },
+  }
+}
+
+fn parse_int_val(chars: List<String>, idx: Int) -> Result<ParseStep, JsonError> {
+  let neg = match char_at(chars: chars, idx: idx) {
+    Some(c) => c == "-",
+    None => false,
+  }
+  let dig_start = if neg { idx + 1 } else { idx }
+  let step = collect_digits(chars: chars, idx: dig_start, acc: "")
+  if String.is_empty(step.text) {
+    return Err(JsonError.InvalidNumber(raw: "-", pos: idx))
+  }
+  // Reject JSON leading zero like `01` or `-01`
+  if String.len(step.text) > 1 and String.starts_with(text: step.text, prefix: "0") {
+    return Err(JsonError.InvalidNumber(raw: step.text, pos: idx))
+  }
+  let full = if neg { "-" + step.text } else { step.text }
+  return match String.parse_int(full) {
+    Some(n) => Ok(ParseStep { val: JsonVal.JInt(n), next: step.next }),
+    None => Err(JsonError.InvalidNumber(raw: full, pos: idx)),
+  }
+}
+
+fn parse_array_items(chars: List<String>, idx: Int, acc: List<JsonVal>) -> Result<ParseStep, JsonError> {
+  let p = skip_ws(chars: chars, idx: idx)
+  let item = parse_value(chars: chars, idx: p)?
+  let next_acc = List.push(list: acc, item: item.val)
+  let after = skip_ws(chars: chars, idx: item.next)
+  return match char_at(chars: chars, idx: after) {
+    Some(c) => if c == "," {
+      parse_array_items(chars: chars, idx: after + 1, acc: next_acc)
+    } else if c == "]" {
+      Ok(ParseStep { val: JsonVal.JArr(next_acc), next: after + 1 })
+    } else {
+      Err(JsonError.UnexpectedChar(ch: c, pos: after))
+    },
+    None => Err(JsonError.UnexpectedEof),
+  }
+}
+
+fn parse_array(chars: List<String>, idx: Int) -> Result<ParseStep, JsonError> {
+  let p = skip_ws(chars: chars, idx: idx + 1)
+  return match char_at(chars: chars, idx: p) {
+    Some(c) => if c == "]" {
+      Ok(ParseStep { val: JsonVal.JArr([]), next: p + 1 })
+    } else {
+      parse_array_items(chars: chars, idx: p, acc: [])
+    },
+    None => Err(JsonError.UnexpectedEof),
+  }
+}
+
+fn parse_object_entries(chars: List<String>, idx: Int, acc: Map<String, JsonVal>) -> Result<ParseStep, JsonError> {
+  let p = skip_ws(chars: chars, idx: idx)
+  let key_step = parse_string(chars: chars, idx: p)?
+  let colon_pos = skip_ws(chars: chars, idx: key_step.next)
+  let after_colon = match char_at(chars: chars, idx: colon_pos) {
+    Some(c) => if c == ":" {
+      colon_pos + 1
+    } else {
+      return Err(JsonError.UnexpectedChar(ch: c, pos: colon_pos))
+    },
+    None => return Err(JsonError.UnexpectedEof),
+  }
+  let val_step = parse_value(chars: chars, idx: after_colon)?
+  let next_acc = Map.set(map: acc, key: key_step.text, value: val_step.val)
+  let after = skip_ws(chars: chars, idx: val_step.next)
+  return match char_at(chars: chars, idx: after) {
+    Some(c) => if c == "," {
+      parse_object_entries(chars: chars, idx: after + 1, acc: next_acc)
+    } else if c == "}" {
+      Ok(ParseStep { val: JsonVal.JObj(next_acc), next: after + 1 })
+    } else {
+      Err(JsonError.UnexpectedChar(ch: c, pos: after))
+    },
+    None => Err(JsonError.UnexpectedEof),
+  }
+}
+
+fn parse_object(chars: List<String>, idx: Int) -> Result<ParseStep, JsonError> {
+  let p = skip_ws(chars: chars, idx: idx + 1)
+  return match char_at(chars: chars, idx: p) {
+    Some(c) => if c == "}" {
+      Ok(ParseStep { val: JsonVal.JObj(Map.empty()), next: p + 1 })
+    } else {
+      parse_object_entries(chars: chars, idx: p, acc: Map.empty())
+    },
+    None => Err(JsonError.UnexpectedEof),
+  }
+}
+
+fn parse_value(chars: List<String>, idx: Int) -> Result<ParseStep, JsonError> {
+  let p = skip_ws(chars: chars, idx: idx)
+  return match char_at(chars: chars, idx: p) {
+    None => Err(JsonError.UnexpectedEof),
+    Some(c) => if c == "\"" {
+      let s = parse_string(chars: chars, idx: p)?
+      Ok(ParseStep { val: JsonVal.JStr(s.text), next: s.next })
+    } else if c == "[" {
+      parse_array(chars: chars, idx: p)
+    } else if c == "{" {
+      parse_object(chars: chars, idx: p)
+    } else if c == "t" {
+      if match_word(chars: chars, idx: p, word: ["t", "r", "u", "e"], wi: 0) {
+        Ok(ParseStep { val: JsonVal.JBool(true), next: p + 4 })
+      } else {
+        Err(JsonError.InvalidLiteral(p))
+      }
+    } else if c == "f" {
+      if match_word(chars: chars, idx: p, word: ["f", "a", "l", "s", "e"], wi: 0) {
+        Ok(ParseStep { val: JsonVal.JBool(false), next: p + 5 })
+      } else {
+        Err(JsonError.InvalidLiteral(p))
+      }
+    } else if c == "n" {
+      if match_word(chars: chars, idx: p, word: ["n", "u", "l", "l"], wi: 0) {
+        Ok(ParseStep { val: JsonVal.JNull, next: p + 4 })
+      } else {
+        Err(JsonError.InvalidLiteral(p))
+      }
+    } else if c == "-" or is_digit(c) {
+      parse_int_val(chars: chars, idx: p)
+    } else {
+      Err(JsonError.UnexpectedChar(ch: c, pos: p))
+    },
+  }
+}
+
+@intent "Parse a complete JSON document (integer subset) via recursive descent, rejecting leading zeros, invalid escapes, and trailing garbage"
+pub fn parse_json_doc(input: String) -> Result<JsonVal, JsonError> {
+  let chars = String.chars(input)
+  let step = parse_value(chars: chars, idx: 0)?
+  let end = skip_ws(chars: chars, idx: step.next)
+  if end < List.len(chars) {
+    return Err(JsonError.TrailingContent(end))
+  }
+  return Ok(step.val)
+}
+
+@intent "Compare two JSON texts for structural JsonVal equality (validating deep Map and recursive Enum equality)"
+pub fn json_semantic_eq(a: String, b: String) -> Result<Bool, JsonError> {
+  let va = parse_json_doc(a)?
+  let vb = parse_json_doc(b)?
+  return Ok(va == vb)
+}
+tests {
+  case "parse nested objects, arrays, escapes, negative numbers, and Unicode/emoji" {
+    let raw = " { \"name\" : \"中文🚀\" , \"ok\": true, \"empty\": [], \"nums\": [-42, 0, 7], \"meta\": { \"esc\": \"a\\nb\\t\\\"c\\\"\", \"nil\": null } } "
+    let parsed = parse_json_doc(raw)
+    expect Result.is_ok(parsed)
+    expect json_semantic_eq(a: "{\"a\": 1, \"b\": [2, 3]}", b: "{\"b\": [2, 3], \"a\": 1}") == Ok(true)
+    expect json_semantic_eq(a: "{\"a\": 1}", b: "{\"a\": 2}") == Ok(false)
+    expect json_semantic_eq(a: "{\"a\": 1}", b: "{\"b\": 1}") == Ok(false)
+  }
+  case "reject canonical invalid inputs from JSONTestSuite" {
+    expect parse_json_doc("") == Err(JsonError.UnexpectedEof)
+    expect parse_json_doc("01") == Err(JsonError.InvalidNumber(raw: "01", pos: 0))
+    expect parse_json_doc("[1, 2,]") == Err(JsonError.UnexpectedChar(ch: "]", pos: 6))
+    expect parse_json_doc("{\"a\": 1} extra") == Err(JsonError.TrailingContent(9))
+    expect parse_json_doc("\"unterminated") == Err(JsonError.UnterminatedString(0))
+    expect parse_json_doc("\"bad\\x\"") == Err(JsonError.InvalidEscape(ch: "x", pos: 5))
+    expect parse_json_doc("tru") == Err(JsonError.InvalidLiteral(0))
+  }
+}

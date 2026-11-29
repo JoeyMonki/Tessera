@@ -1,0 +1,114 @@
+module finance.approval
+
+// Golden Example 3: Multi-Level Expense Approval Workflow
+// Showcases: exhaustive enum state machines, zero-coloring structured concurrency `parallel { ... }`, and clear human audit boundaries
+
+pub type EmployeeId = newtype String where len(self) > 0
+pub type DeptId = newtype String where len(self) > 0
+
+pub type ExpenseCategory = enum {
+  Travel,
+  Software,
+  Hardware,
+  Entertainment,
+}
+
+pub type ExpenseRequest = record {
+  employee_id: EmployeeId,
+  dept_id: DeptId,
+  category: ExpenseCategory,
+  amount_cents: Int,
+} where amount_cents > 0
+
+pub type PolicyCheck = enum {
+  Compliant,
+  Violation(rule: String),
+}
+
+pub type ApprovalDecision = enum {
+  AutoApproved(reason: String),
+  NeedsManagerReview(budget_remaining_cents: Int),
+  Rejected(reason: String),
+}
+
+pub effect BudgetService {
+  remaining_cents(dept: DeptId) -> Result<Int, String>
+}
+
+pub effect PolicyService {
+  verify(employee: EmployeeId, category: ExpenseCategory, amount_cents: Int) -> Result<PolicyCheck, String>
+}
+
+@intent "Verify department budget and compliance policy in parallel to auto-approve, route to manager review, or reject an expense request"
+pub fn evaluate_expense(
+  req: ExpenseRequest,
+  auto_approve_limit_cents: Int where auto_approve_limit_cents >= 0,
+) -> Result<ApprovalDecision, String>
+  uses [BudgetService.remaining_cents, PolicyService.verify]
+  ensures(res) {
+    match res {
+      Ok(decision) => match decision {
+        ApprovalDecision.AutoApproved(_) => req.amount_cents <= auto_approve_limit_cents,
+        ApprovalDecision.NeedsManagerReview(rem) => rem >= req.amount_cents,
+        ApprovalDecision.Rejected(_) => true,
+      },
+      Err(_) => true,
+    }
+  }
+{
+  // Structured concurrency: no async/await coloring; compiler checks effect safety of parallel branches
+  let checks = parallel {
+    budget: BudgetService.remaining_cents(req.dept_id),
+    policy: PolicyService.verify(
+      employee: req.employee_id,
+      category: req.category,
+      amount_cents: req.amount_cents,
+    ),
+  }
+
+  let policy_res = checks.policy?
+  match policy_res {
+    PolicyCheck.Violation(rule) => return Ok(ApprovalDecision.Rejected(rule)),
+    PolicyCheck.Compliant => (),
+  }
+
+  let remaining = checks.budget?
+  if req.amount_cents > remaining {
+    return Ok(ApprovalDecision.Rejected("exceeds_department_budget"))
+  }
+
+  if req.amount_cents <= auto_approve_limit_cents {
+    return Ok(ApprovalDecision.AutoApproved("within_auto_limit_and_compliant"))
+  }
+
+  return Ok(ApprovalDecision.NeedsManagerReview(remaining))
+}
+tests {
+  case "auto-approves compliant expense within auto-approval limit" {
+    mock BudgetService.remaining_cents => Ok(50000)
+    mock PolicyService.verify => Ok(PolicyCheck.Compliant)
+
+    let req = ExpenseRequest {
+      employee_id: EmployeeId("emp_1"),
+      dept_id: DeptId("eng"),
+      category: ExpenseCategory.Software,
+      amount_cents: 2000,
+    }
+    let res = evaluate_expense(req: req, auto_approve_limit_cents: 5000)
+    expect res == Ok(ApprovalDecision.AutoApproved("within_auto_limit_and_compliant"))
+  }
+
+  case "rejects policy violation even when department budget is sufficient" {
+    mock BudgetService.remaining_cents => Ok(999999)
+    mock PolicyService.verify => Ok(PolicyCheck.Violation("entertainment_requires_vp_preapproval"))
+
+    let req = ExpenseRequest {
+      employee_id: EmployeeId("emp_2"),
+      dept_id: DeptId("sales"),
+      category: ExpenseCategory.Entertainment,
+      amount_cents: 1000,
+    }
+    let res = evaluate_expense(req: req, auto_approve_limit_cents: 5000)
+    expect res == Ok(ApprovalDecision.Rejected("entertainment_requires_vp_preapproval"))
+  }
+}

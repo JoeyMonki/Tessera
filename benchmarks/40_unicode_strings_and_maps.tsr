@@ -1,0 +1,35 @@
+module bench.unicode_and_maps
+
+@intent "Verify Unicode CJK and astral-plane Emoji string length, chars, splitting, and Map keys"
+pub fn unicode_metrics(s: String) -> List<Int> {
+  let c1 = len(s)
+  let c2 = String.len(s)
+  let c3 = len(String.chars(s))
+  return [c1, c2, c3]
+}
+
+pub fn unicode_map_lookup(key: String) -> Option<Int> {
+  let m0: Map<String, Int> = Map.empty()
+  let m1 = Map.set(map: m0, key: "", value: 0)
+  let m2 = Map.set(map: m1, key: "你好", value: 42)
+  let m3 = Map.set(map: m2, key: "🚀", value: 99)
+  let m4 = Map.set(map: m3, key: "a\"b\\c", value: 7)
+  return Map.get(map: m4, key: key)
+}
+
+pub fn reverse_unicode(s: String) -> String {
+  return List.join(items: List.reverse(String.chars(s)), sep: "")
+}
+tests {
+  case "CJK and astral-plane emoji length, reverse, and map keys" {
+    expect unicode_metrics("你好🚀") == [3, 3, 3]
+    expect unicode_metrics("🚀") == [1, 1, 1]
+    expect unicode_metrics("") == [0, 0, 0]
+    expect reverse_unicode("A🚀中!") == "!中🚀A"
+    expect unicode_map_lookup("") == Some(0)
+    expect unicode_map_lookup("你好") == Some(42)
+    expect unicode_map_lookup("🚀") == Some(99)
+    expect unicode_map_lookup("a\"b\\c") == Some(7)
+    expect unicode_map_lookup("missing") == None
+  }
+}

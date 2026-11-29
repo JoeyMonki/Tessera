@@ -1,0 +1,38 @@
+{
+  "name": "tessera-lang",
+  "displayName": "Tessera — AI-First Programming Language",
+  "description": "Syntax highlighting, language configuration, and LSP integration for Tessera (.tsr) files.",
+  "version": "1.0.0",
+  "publisher": "tessera-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tessera",
+        "aliases": ["Tessera", "tessera"],
+        "extensions": [".tsr"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tessera",
+        "scopeName": "source.tessera",
+        "path": "./syntaxes/tessera.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Tessera",
+      "properties": {
+        "tessera.server.path": {
+          "type": "string",
+          "default": "tessera",
+          "description": "Path to the `tessera` executable (invoked with `tessera lsp`)."
+        }
+      }
+    }
+  }
+}

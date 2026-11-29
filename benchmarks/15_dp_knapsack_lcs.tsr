@@ -1,0 +1,107 @@
+module bench.dp_knapsack
+
+pub type KnapItem = record {
+  weight: Int,
+  value: Int,
+} where weight > 0 and value >= 0
+
+pub type MemoOut = record {
+  ans: Int,
+  memo: Map<String, Int>,
+}
+
+pub fn knap_key(idx: Int, cap: Int) -> String {
+  return Int.to_string(idx) + ":" + Int.to_string(cap)
+}
+
+pub fn knap_rec(
+  items: List<KnapItem>,
+  idx: Int,
+  cap: Int,
+  memo: Map<String, Int>,
+) -> MemoOut {
+  if idx >= len(items) or cap <= 0 {
+    return MemoOut { ans: 0, memo: memo }
+  } else {
+    let key = knap_key(idx: idx, cap: cap)
+    match Map.get(map: memo, key: key) {
+      Some(cached) => return MemoOut { ans: cached, memo: memo },
+      None => {
+        let skip = knap_rec(items: items, idx: idx + 1, cap: cap, memo: memo)
+        let cur = match List.get(list: items, index: idx) {
+          Some(it) => it,
+          None => return skip,
+        }
+        let best_out = if cur.weight <= cap {
+          let take = knap_rec(items: items, idx: idx + 1, cap: cap - cur.weight, memo: skip.memo)
+          let take_val = cur.value + take.ans
+          MemoOut { ans: max(a: skip.ans, b: take_val), memo: take.memo }
+        } else {
+          skip
+        }
+        let next_memo = Map.set(map: best_out.memo, key: key, value: best_out.ans)
+        return MemoOut { ans: best_out.ans, memo: next_memo }
+      },
+    }
+  }
+}
+
+@intent "0/1 Knapsack solved via pure functional top-down memoized DP"
+pub fn knapsack(items: List<KnapItem>, capacity: Int where capacity >= 0) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  let out = knap_rec(items: items, idx: 0, cap: capacity, memo: Map.empty())
+  return out.ans
+}
+
+@intent "Minimum coin change using bottom-up immutable DP table"
+pub fn min_coins(coins: List<Int>, amount: Int where amount >= 0) -> Option<Int> {
+  let inf = amount + 1
+  let init_dp = List.fold(
+    items: List.range(start: 1, end: amount + 1),
+    init: Map.set(map: Map.empty(), key: 0, value: 0),
+    f: fn(m, i) => Map.set(map: m, key: i, value: inf),
+  )
+  let dp = List.fold(
+    items: List.range(start: 1, end: amount + 1),
+    init: init_dp,
+    f: fn(m, a) => {
+      let best = List.fold(
+        items: coins,
+        init: inf,
+        f: fn(cur_best, c) => {
+          if c > 0 and c <= a {
+            let prev = Option.unwrap_or(opt: Map.get(map: m, key: a - c), default: inf)
+            min(a: cur_best, b: prev + 1)
+          } else {
+            cur_best
+          }
+        },
+      )
+      Map.set(map: m, key: a, value: best)
+    },
+  )
+  let ans = Option.unwrap_or(opt: Map.get(map: dp, key: amount), default: inf)
+  if ans >= inf {
+    return None
+  } else {
+    return Some(ans)
+  }
+}
+tests {
+  case "0/1 knapsack and min coins classic instances" {
+    let items = [
+      KnapItem { weight: 2, value: 3 },
+      KnapItem { weight: 3, value: 4 },
+      KnapItem { weight: 4, value: 5 },
+      KnapItem { weight: 5, value: 8 },
+    ]
+    expect knapsack(items: items, capacity: 7) == 11
+    expect knapsack(items: items, capacity: 5) == 8
+    expect min_coins(coins: [1, 3, 4], amount: 6) == Some(2)
+    expect min_coins(coins: [2, 5], amount: 3) == None
+    expect min_coins(coins: [1, 5, 10], amount: 0) == Some(0)
+  }
+}

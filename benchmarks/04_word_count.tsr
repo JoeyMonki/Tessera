@@ -1,0 +1,36 @@
+module bench.word_count
+
+// Benchmark 04 (Exercism Word Count):
+// Case normalization + splitting + filtering empty tokens + folding into immutable Map<String, Int>
+
+@intent "Count word occurrences in a sentence (case-insensitive, ignoring extra spaces)"
+pub fn word_count(sentence: String) -> Map<String, Int> {
+  let lower = String.to_lower(sentence)
+  let raw_parts = String.split(text: lower, sep: " ")
+  let words = List.filter(
+    items: List.map(items: raw_parts, f: fn(w) => String.trim(w)),
+    pred: fn(w) => not String.is_empty(w),
+  )
+  return List.fold(
+    items: words,
+    init: Map.empty(),
+    f: fn(acc, w) => Map.set(
+      map: acc,
+      key: w,
+      value: Option.unwrap_or(opt: Map.get(map: acc, key: w), default: 0) + 1,
+    ),
+  )
+}
+tests {
+  case "case-insensitive counting and multiple spaces" {
+    let counts = word_count("Go  go STOP   Stop stop  go")
+    expect Map.len(counts) == 2
+    expect Map.get(map: counts, key: "go") == Some(3)
+    expect Map.get(map: counts, key: "stop") == Some(3)
+    expect Map.get(map: counts, key: "missing") == None
+  }
+  case "blank string returns empty Map" {
+    let empty = word_count("    ")
+    expect Map.len(empty) == 0
+  }
+}

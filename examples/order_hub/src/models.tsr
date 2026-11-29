@@ -1,0 +1,36 @@
+module hub.models
+
+// Tessera v1.0 flagship project: e-commerce order & inventory hub — generic domain models layer
+
+pub type Sku = newtype String where len(self) > 0
+
+pub type Page<T> = record {
+  items: List<T>,
+  total: Int,
+  has_more: Bool,
+} where total >= 0
+
+pub type Envelope<T, E> = enum {
+  Success(data: T, timestamp_ms: Int),
+  Failure(error: E, timestamp_ms: Int),
+}
+
+pub type CartLine = record {
+  sku: Sku,
+  unit_price_cents: Int,
+  qty: Int,
+  active: Bool,
+} where unit_price_cents >= 0 and qty > 0
+
+pub type CheckoutReceipt = record {
+  sku_summary: String,
+  subtotal_cents: Int,
+  discount_cents: Int,
+  payable_cents: Int,
+} where subtotal_cents >= 0 and discount_cents >= 0 and payable_cents >= 0
+
+pub type CheckoutError = enum {
+  EmptyCart,
+  OutOfStock(sku: Sku, requested: Int, available: Int),
+  StoreError(reason: String),
+}

@@ -1,0 +1,37 @@
+module ledger.types
+
+// Multi-file showcase project: double-entry ledger transfer system — domain types layer
+
+pub type AccountId = newtype String where len(self) > 0
+pub type TransferId = newtype String where len(self) > 0
+
+pub type AccountStatus = enum {
+  Active,
+  Frozen,
+  Closed,
+}
+
+pub type Account = record {
+  id: AccountId,
+  owner: String,
+  status: AccountStatus,
+  balance_cents: Int,
+} where balance_cents >= 0
+
+pub type TransferReceipt = record {
+  transfer_id: TransferId,
+  from_id: AccountId,
+  to_id: AccountId,
+  amount_cents: Int,
+  fee_cents: Int,
+  tag: String,
+  timestamp_ms: Int,
+} where amount_cents > 0 and fee_cents >= 0
+
+pub type LedgerError = enum {
+  SameAccount(id: AccountId),
+  AccountNotFound(id: AccountId),
+  AccountNotActive(id: AccountId, status: AccountStatus),
+  InsufficientFunds(available: Int, required: Int),
+  StoreFailed(reason: String),
+}

@@ -1,0 +1,9 @@
+module demo.div_by_zero
+
+// Negative Example 6: Unguarded integer division by zero
+// The Tier 2 static interval prover catches this at compile time and reports E0410_POSSIBLE_DIV_BY_ZERO!
+
+@intent "Compute average, but forgot to constrain count > 0"
+pub fn unsafe_average(total: Int, count: Int where count >= 0) -> Int {
+  return total / count
+}

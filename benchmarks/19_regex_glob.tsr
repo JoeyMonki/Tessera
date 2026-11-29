@@ -1,0 +1,52 @@
+module bench.glob_match
+
+pub fn match_rec(
+  pat: List<String>,
+  pi: Int,
+  text: List<String>,
+  ti: Int,
+) -> Bool {
+  let p_done = pi >= len(pat)
+  let t_done = ti >= len(text)
+  if p_done and t_done {
+    return true
+  } else if p_done {
+    return false
+  } else {
+    let pc = Option.unwrap_or(opt: List.get(list: pat, index: pi), default: "")
+    if pc == "*" {
+      // `*` matches zero characters OR consumes one character and stays on `*`
+      if match_rec(pat: pat, pi: pi + 1, text: text, ti: ti) {
+        return true
+      } else if not t_done {
+        return match_rec(pat: pat, pi: pi, text: text, ti: ti + 1)
+      } else {
+        return false
+      }
+    } else if t_done {
+      return false
+    } else {
+      let tc = Option.unwrap_or(opt: List.get(list: text, index: ti), default: "")
+      if pc == "?" or pc == tc {
+        return match_rec(pat: pat, pi: pi + 1, text: text, ti: ti + 1)
+      } else {
+        return false
+      }
+    }
+  }
+}
+
+@intent "Match a string against a wildcard glob pattern supporting `*` and `?`"
+pub fn glob_match(pattern: String, text: String) -> Bool {
+  return match_rec(pat: String.chars(pattern), pi: 0, text: String.chars(text), ti: 0)
+}
+tests {
+  case "wildcard * and ? matching including backtracking" {
+    expect glob_match(pattern: "*.tsr", text: "main.tsr") == true
+    expect glob_match(pattern: "a*b?d", text: "axxxbyd") == true
+    expect glob_match(pattern: "a*b?d", text: "axxxbd") == false
+    expect glob_match(pattern: "***", text: "") == true
+    expect glob_match(pattern: "foo*bar*baz", text: "foo123bar456bar789baz") == true
+    expect glob_match(pattern: "foo?bar", text: "fooxbar") == true
+  }
+}

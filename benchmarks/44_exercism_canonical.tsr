@@ -1,0 +1,174 @@
+module bench.exercism_canonical
+
+// Benchmark 44 (Exercism problem-specifications Canonical Edge-Case Pack):
+// Aligned with Exercism canonical-data.json edge cases:
+// 1. Leap Year  2. Matching Brackets (including Unicode & Emoji)
+// 3. Anagrams (direct structural `==` comparison on Map<String, Int> frequency tables)
+// 4. Luhn Checksum
+
+@intent "Exercism Leap: determine whether a Gregorian year is a leap year"
+pub fn is_leap_year(year: Int) -> Bool {
+  if year % 400 == 0 {
+    return true
+  }
+  if year % 100 == 0 {
+    return false
+  }
+  return year % 4 == 0
+}
+
+fn matching_open(close: String) -> String {
+  return match close {
+    ")" => "(",
+    "]" => "[",
+    "}" => "{",
+    _ => "",
+  }
+}
+
+fn check_brackets_rec(chars: List<String>, idx: Int, stack: List<String>) -> Bool {
+  if idx >= List.len(chars) {
+    return List.is_empty(stack)
+  }
+  let c = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+  if c == "(" or c == "[" or c == "{" {
+    return check_brackets_rec(chars: chars, idx: idx + 1, stack: List.push(list: stack, item: c))
+  }
+  if c == ")" or c == "]" or c == "}" {
+    let n = List.len(stack)
+    if n == 0 {
+      return false
+    }
+    let top = Option.unwrap_or(opt: List.get(list: stack, index: n - 1), default: "")
+    if top != matching_open(c) {
+      return false
+    }
+    let popped = List.slice(list: stack, start: 0, end: n - 1)
+    return check_brackets_rec(chars: chars, idx: idx + 1, stack: popped)
+  }
+  return check_brackets_rec(chars: chars, idx: idx + 1, stack: stack)
+}
+
+@intent "Exercism Matching Brackets: verify nested () [] {} balance (ignoring regular characters and Unicode emoji)"
+pub fn brackets_paired(input: String) -> Bool {
+  return check_brackets_rec(chars: String.chars(input), idx: 0, stack: [])
+}
+
+fn char_freq(word: String) -> Map<String, Int> {
+  let chars = String.chars(String.to_lower(word))
+  return List.fold(
+    items: chars,
+    init: Map.empty(),
+    f: fn(acc, ch) => {
+      let cur = Option.unwrap_or(opt: Map.get(map: acc, key: ch), default: 0)
+      Map.set(map: acc, key: ch, value: cur + 1)
+    },
+  )
+}
+
+@intent "Exercism Anagram: filter candidate words that are case-insensitive anagrams excluding self using Map == Map equality"
+pub fn find_anagrams(target: String, candidates: List<String>) -> List<String> {
+  let norm_target = String.to_lower(target)
+  let target_freq = char_freq(target)
+  return List.filter(
+    items: candidates,
+    pred: fn(cand) => {
+      let norm_c = String.to_lower(cand)
+      norm_c != norm_target and char_freq(cand) == target_freq
+    },
+  )
+}
+
+fn luhn_sum_rec(digits: List<Int>, idx: Int, from_right: Int, acc: Int) -> Int {
+  if idx < 0 {
+    return acc
+  }
+  let d = Option.unwrap_or(opt: List.get(list: digits, index: idx), default: 0)
+  let contrib = if from_right % 2 == 1 {
+    let doubled = d * 2
+    if doubled > 9 { doubled - 9 } else { doubled }
+  } else {
+    d
+  }
+  return luhn_sum_rec(digits: digits, idx: idx - 1, from_right: from_right + 1, acc: acc + contrib)
+}
+
+fn parse_luhn_digits(chars: List<String>, idx: Int, acc: List<Int>) -> Option<List<Int>> {
+  if idx >= List.len(chars) {
+    return Some(acc)
+  }
+  let c = Option.unwrap_or(opt: List.get(list: chars, index: idx), default: "")
+  if c == " " {
+    return parse_luhn_digits(chars: chars, idx: idx + 1, acc: acc)
+  }
+  return match String.parse_int(c) {
+    Some(d) => if d >= 0 and d <= 9 {
+      parse_luhn_digits(chars: chars, idx: idx + 1, acc: List.push(list: acc, item: d))
+    } else {
+      None
+    },
+    None => None,
+  }
+}
+
+@intent "Exercism Luhn: validate digit string using the Luhn checksum (ignoring spaces, rejecting non-digits and single characters)"
+pub fn luhn_valid(code: String) -> Bool {
+  return match parse_luhn_digits(chars: String.chars(code), idx: 0, acc: []) {
+    None => false,
+    Some(digits) => {
+      let n = List.len(digits)
+      if n <= 1 {
+        false
+      } else {
+        luhn_sum_rec(digits: digits, idx: n - 1, from_right: 0, acc: 0) % 10 == 0
+      }
+    },
+  }
+}
+
+@intent "Verify Unicode scalar length matches String.chars count for CJK and emoji strings"
+pub fn unicode_char_len(text: String) -> Int
+  ensures(n) {
+    n == List.len(String.chars(text))
+  }
+{
+  return String.len(text)
+}
+tests {
+  case "Exercism Leap canonical cases" {
+    expect is_leap_year(1996) == true
+    expect is_leap_year(1900) == false
+    expect is_leap_year(2000) == true
+    expect is_leap_year(2100) == false
+    expect is_leap_year(2400) == true
+    expect is_leap_year(2015) == false
+  }
+  case "Exercism Matching Brackets canonical + Unicode cases" {
+    expect brackets_paired("") == true
+    expect brackets_paired("([{}({}[])])") == true
+    expect brackets_paired("[{]}") == false
+    expect brackets_paired("(((") == false
+    expect brackets_paired("λ(x) = [x + 🚀] + {中文}") == true
+  }
+  case "Exercism Anagram canonical cases (Map == Map)" {
+    expect find_anagrams(target: "listen", candidates: ["enlists", "google", "inlets", "banana", "Listen"]) == ["inlets"]
+    expect find_anagrams(target: "Orchestra", candidates: ["cashregister", "Carthorse", "radishes"]) == ["Carthorse"]
+    expect find_anagrams(target: "BANANA", candidates: ["BANANA", "Banana", "banana"]) == []
+  }
+  case "Exercism Luhn canonical cases" {
+    expect luhn_valid("0") == false
+    expect luhn_valid(" 0 ") == false
+    expect luhn_valid("059") == true
+    expect luhn_valid("59") == true
+    expect luhn_valid("055 444 285") == true
+    expect luhn_valid("055 444 286") == false
+    expect luhn_valid("055-444-285") == false
+    expect luhn_valid("0000 0") == true
+    expect luhn_valid("091") == true
+  }
+  case "Unicode scalar length strictly matches chars length" {
+    expect unicode_char_len("hello") == 5
+    expect unicode_char_len("中文🚀🔥") == 4
+    expect len("🚀") == 1
+  }
+}

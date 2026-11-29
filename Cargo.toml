@@ -1,0 +1,12 @@
+[package]
+name = "tessera"
+version = "1.0.0"
+edition = "2024"
+description = "Tessera v1.0 — An AI-First Programming Language, Verifier, LSP & MCP Toolchain"
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[dependencies]
+# Pure Rust std — zero external dependencies for instant builds and single-binary speed.

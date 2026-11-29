@@ -1,0 +1,52 @@
+module bench.matrix
+
+@intent "Transpose a rectangular 2D integer matrix using nested higher-order lambdas"
+pub fn transpose(m: List<List<Int>>) -> List<List<Int>> {
+  if List.is_empty(m) {
+    return []
+  } else {
+    let first_row = Option.unwrap_or(opt: List.get(list: m, index: 0), default: [])
+    let cols = len(first_row)
+    return List.map(
+      items: List.range(start: 0, end: cols),
+      f: fn(c) => List.map(
+        items: m,
+        f: fn(row) => Option.unwrap_or(opt: List.get(list: row, index: c), default: 0),
+      ),
+    )
+  }
+}
+
+pub fn dot_product(a: List<Int>, b: List<Int>) -> Int {
+  let n = min(a: len(a), b: len(b))
+  return List.fold(
+    items: List.range(start: 0, end: n),
+    init: 0,
+    f: fn(acc, i) => {
+      let av = Option.unwrap_or(opt: List.get(list: a, index: i), default: 0)
+      let bv = Option.unwrap_or(opt: List.get(list: b, index: i), default: 0)
+      acc + (av * bv)
+    },
+  )
+}
+
+@intent "Multiply two compatible 2D integer matrices A (m x k) and B (k x n)"
+pub fn mat_mul(a: List<List<Int>>, b: List<List<Int>>) -> List<List<Int>> {
+  let bt = transpose(b)
+  return List.map(
+    items: a,
+    f: fn(row) => List.map(
+      items: bt,
+      f: fn(col) => dot_product(a: row, b: col),
+    ),
+  )
+}
+tests {
+  case "transpose and matrix multiplication" {
+    let a = [[1, 2, 3], [4, 5, 6]]
+    let b = [[7, 8], [9, 10], [11, 12]]
+    expect transpose(a) == [[1, 4], [2, 5], [3, 6]]
+    expect mat_mul(a: a, b: b) == [[58, 64], [139, 154]]
+    expect transpose([]) == []
+  }
+}

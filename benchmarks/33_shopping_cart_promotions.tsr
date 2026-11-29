@@ -1,0 +1,87 @@
+module bench.pricing
+
+pub type CartLine = record {
+  sku: String,
+  unit_cents: Int,
+  qty: Int,
+} where unit_cents >= 0 and qty > 0
+
+pub type Promo = enum {
+  NoPromo,
+  FlatOff(cents: Int),
+  PercentOff(pct: Int, max_discount: Int),
+  BuyTwoGetOne(sku: String),
+}
+
+pub fn cart_subtotal(lines: List<CartLine>) -> Int {
+  return List.fold(items: lines, init: 0, f: fn(acc, l) => acc + (l.unit_cents * l.qty))
+}
+
+pub fn compute_discount(lines: List<CartLine>, subtotal: Int where subtotal >= 0, promo: Promo) -> Int
+  ensures(res) {
+    res >= 0 and res <= subtotal
+  }
+{
+  let raw = match promo {
+    Promo.NoPromo => 0,
+    Promo.FlatOff(cents) => max(a: 0, b: cents),
+    Promo.PercentOff(pct, max_discount) => {
+      let safe_pct = clamp(value: pct, low: 0, high: 100)
+      let pct_off = (subtotal * safe_pct) / 100
+      min(a: pct_off, b: max(a: 0, b: max_discount))
+    },
+    Promo.BuyTwoGetOne(target_sku) => {
+      List.fold(
+        items: lines,
+        init: 0,
+        f: fn(acc, l) => {
+          if l.sku == target_sku {
+            let free_units = l.qty / 3
+            acc + (free_units * l.unit_cents)
+          } else {
+            acc
+          }
+        },
+      )
+    },
+  }
+  return clamp(value: raw, low: 0, high: subtotal)
+}
+
+@intent "Compute final payable cents after promotion and basis-point sales tax"
+pub fn checkout_total(
+  lines: List<CartLine>,
+  promo: Promo,
+  tax_bps: Int where tax_bps >= 0 and tax_bps <= 3000,
+) -> Int
+  ensures(res) {
+    res >= 0
+  }
+{
+  let sub = cart_subtotal(lines)
+  let disc = compute_discount(lines: lines, subtotal: sub, promo: promo)
+  let taxable = sub - disc
+  let tax = (taxable * tax_bps) / 10000
+  return taxable + tax
+}
+tests {
+  case "tiered promos and basis-point tax" {
+    let lines = [
+      CartLine { sku: "mug", unit_cents: 1000, qty: 3 },
+      CartLine { sku: "tea", unit_cents: 500, qty: 2 },
+    ]
+    expect cart_subtotal(lines) == 4000
+    expect checkout_total(lines: lines, promo: Promo.PercentOff(pct: 25, max_discount: 800), tax_bps: 1000) == 3520
+    expect checkout_total(lines: lines, promo: Promo.BuyTwoGetOne("mug"), tax_bps: 0) == 3000
+    expect checkout_total(lines: lines, promo: Promo.FlatOff(99999), tax_bps: 800) == 0
+  }
+  property "discount never exceeds subtotal and total is non-negative" (
+    price: Int where price >= 0 and price <= 5000,
+    pct: Int where pct >= -20 and pct <= 150,
+    cap: Int where cap >= -10 and cap <= 2000,
+  ) {
+    let lines = [CartLine { sku: "x", unit_cents: price, qty: 2 }]
+    let total = checkout_total(lines: lines, promo: Promo.PercentOff(pct: pct, max_discount: cap), tax_bps: 500)
+    expect total >= 0
+  }
+}

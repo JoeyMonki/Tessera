@@ -1,0 +1,62 @@
+module bench.prover_torture
+
+// Stress-tests Tier-2 static interval/relational prover with diverse non-zero division guards!
+
+pub fn div_else_guard(x: Int) -> Int {
+  if x == 0 {
+    return 0
+  } else {
+    return 100 / x
+  }
+}
+
+pub fn div_early_return_guard(x: Int) -> Int {
+  if x == 0 {
+    return 0
+  }
+  return 100 / x
+}
+
+pub fn div_ne_guard(x: Int) -> Int {
+  if x != 0 {
+    return 100 / x
+  } else {
+    return 0
+  }
+}
+
+pub fn div_negative_guard(x: Int) -> Int {
+  if x < 0 {
+    return 100 / x
+  } else {
+    return 0
+  }
+}
+
+pub fn div_relational_diff(a: Int, b: Int) -> Int {
+  if a > b {
+    return 100 / (a - b)
+  } else {
+    return 0
+  }
+}
+
+pub fn div_compound_and(x: Int, y: Int) -> Int {
+  if x >= 1 and y >= 2 {
+    return 100 / (x + y)
+  } else {
+    return 0
+  }
+}
+tests {
+  case "all statically proven safe divisions match runtime behavior" {
+    expect div_else_guard(0) == 0
+    expect div_else_guard(-4) == -25
+    expect div_early_return_guard(0) == 0
+    expect div_early_return_guard(5) == 20
+    expect div_ne_guard(-5) == -20
+    expect div_negative_guard(-2) == -50
+    expect div_relational_diff(a: 15, b: 5) == 10
+    expect div_compound_and(x: 2, y: 3) == 20
+  }
+}

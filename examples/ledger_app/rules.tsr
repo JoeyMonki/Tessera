@@ -1,0 +1,94 @@
+module ledger.rules
+
+import ledger.types.{ Account, AccountId, AccountStatus, LedgerError }
+
+// Pure business-rules layer: zero external effects, fully verifiable by Tier 2 interval prover + property fuzzing
+
+@intent "Compute 1% transfer fee (min 10 cents, cap 5000 cents); Tier 2 prover statically verifies output stays in [10, 5000]"
+pub fn calculate_fee_cents(amount_cents: Int where amount_cents > 0) -> Int
+  ensures(fee) {
+    fee >= 10 and fee <= 5000
+  }
+{
+  let raw = amount_cents / 100
+  let clamped = clamp(value: raw, low: 10, high: 5000)
+  return clamped
+}
+tests {
+  case "small transfer charges minimum 10-cent fee" {
+    expect calculate_fee_cents(500) == 10
+  }
+
+  case "large transfer fee is capped at 5000 cents" {
+    expect calculate_fee_cents(1000000) == 5000
+  }
+
+  property "fee stays strictly within [10, 5000] for any positive amount" (
+    amt: Int where amt > 0 and amt <= 2000000,
+  ) {
+    let fee = calculate_fee_cents(amt)
+    expect fee >= 10 and fee <= 5000
+  }
+}
+
+@intent "Format a receipt tag using the built-in String and Int standard library"
+pub fn format_receipt_tag(from_id: AccountId, to_id: AccountId, amount_cents: Int) -> String {
+  let clean_from = String.to_upper(String.trim(from_id.value))
+  let clean_to = String.to_upper(String.trim(to_id.value))
+  return "TX:" + clean_from + "->" + clean_to + ":" + Int.to_string(amount_cents)
+}
+tests {
+  case "normalizes account ID casing and formats standard receipt tag" {
+    let tag = format_receipt_tag(
+      from_id: AccountId(" alice "),
+      to_id: AccountId("bob"),
+      amount_cents: 2500,
+    )
+    expect tag == "TX:ALICE->BOB:2500"
+    expect String.starts_with(text: tag, prefix: "TX:")
+  }
+}
+
+@intent "Pure validation: verify both accounts are Active and source balance covers principal plus fee"
+pub fn validate_transfer(
+  from_acc: Account,
+  to_acc: Account,
+  amount_cents: Int where amount_cents > 0,
+  fee_cents: Int where fee_cents >= 0,
+) -> Result<Int, LedgerError> {
+  if from_acc.id == to_acc.id {
+    return Err(LedgerError.SameAccount(from_acc.id))
+  }
+  if from_acc.status != AccountStatus.Active {
+    return Err(LedgerError.AccountNotActive(id: from_acc.id, status: from_acc.status))
+  }
+  if to_acc.status != AccountStatus.Active {
+    return Err(LedgerError.AccountNotActive(id: to_acc.id, status: to_acc.status))
+  }
+  let total_debit = amount_cents + fee_cents
+  if from_acc.balance_cents < total_debit {
+    return Err(LedgerError.InsufficientFunds(
+      available: from_acc.balance_cents,
+      required: total_debit,
+    ))
+  }
+  return Ok(total_debit)
+}
+tests {
+  case "frozen account must reject transfer" {
+    let a = Account {
+      id: AccountId("a1"),
+      owner: "Alice",
+      status: AccountStatus.Frozen,
+      balance_cents: 10000,
+    }
+    let b = Account {
+      id: AccountId("b1"),
+      owner: "Bob",
+      status: AccountStatus.Active,
+      balance_cents: 500,
+    }
+    let res = validate_transfer(from_acc: a, to_acc: b, amount_cents: 1000, fee_cents: 10)
+    expect res == Err(LedgerError.AccountNotActive(id: AccountId("a1"), status: AccountStatus.Frozen))
+  }
+}

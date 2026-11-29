@@ -1,0 +1,93 @@
+module bench.saga
+
+pub effect Inventory {
+  check_stock(sku: String, qty: Int) -> Bool
+  reserve(sku: String, qty: Int) -> Result<String, String>
+  release(reservation_id: String) -> Unit
+}
+
+pub effect Payment {
+  check_limit(user_id: String, cents: Int) -> Bool
+  charge(user_id: String, cents: Int) -> Result<String, String>
+}
+
+pub type OrderReq = record {
+  user_id: String,
+  sku: String,
+  qty: Int,
+  cents: Int,
+} where qty > 0 and cents > 0
+
+pub type SagaReceipt = record {
+  reservation_id: String,
+  charge_id: String,
+}
+
+pub type SagaErr = enum {
+  PreflightRejected(reason: String),
+  ReserveFailed(reason: String),
+  PaymentFailedRolledBack(reason: String),
+}
+
+@intent "Execute parallel preflight checks, reserve inventory, charge payment, and compensate on payment failure"
+pub fn run_checkout_saga(req: OrderReq) -> Result<SagaReceipt, SagaErr>
+  uses [
+    Inventory.check_stock,
+    Inventory.reserve,
+    Inventory.release,
+    Payment.check_limit,
+    Payment.charge,
+  ]
+  ensures(res) {
+    called(Inventory.check_stock)
+    called(Payment.check_limit)
+    match res {
+      Ok(r) => not called(Inventory.release),
+      Err(e) => true,
+    }
+  }
+{
+  let pre = parallel {
+    has_stock: Inventory.check_stock(sku: req.sku, qty: req.qty),
+    has_limit: Payment.check_limit(user_id: req.user_id, cents: req.cents),
+  }
+  if not pre.has_stock {
+    return Err(SagaErr.PreflightRejected("out_of_stock"))
+  } else if not pre.has_limit {
+    return Err(SagaErr.PreflightRejected("over_limit"))
+  } else {
+    let res_id = match Inventory.reserve(sku: req.sku, qty: req.qty) {
+      Ok(id) => id,
+      Err(e) => return Err(SagaErr.ReserveFailed(e)),
+    }
+    match Payment.charge(user_id: req.user_id, cents: req.cents) {
+      Ok(chg_id) => return Ok(SagaReceipt { reservation_id: res_id, charge_id: chg_id }),
+      Err(e) => {
+        Inventory.release(res_id)
+        return Err(SagaErr.PaymentFailedRolledBack(e))
+      },
+    }
+  }
+}
+tests {
+  case "happy path succeeds without rollback" {
+    mock Inventory.check_stock => true
+    mock Payment.check_limit => true
+    mock Inventory.reserve => Ok("res_1")
+    mock Payment.charge => Ok("chg_1")
+    mock Inventory.release => ()
+    let r = run_checkout_saga(OrderReq { user_id: "u1", sku: "book", qty: 2, cents: 4000 })
+    expect r == Ok(SagaReceipt { reservation_id: "res_1", charge_id: "chg_1" })
+    expect_not_called(Inventory.release)
+  }
+  case "payment failure compensates by releasing inventory reservation" {
+    mock Inventory.check_stock => true
+    mock Payment.check_limit => true
+    mock Inventory.reserve => Ok("res_99")
+    mock Payment.charge => Err("card_declined")
+    mock Inventory.release => ()
+    let r = run_checkout_saga(OrderReq { user_id: "u1", sku: "book", qty: 2, cents: 4000 })
+    expect r == Err(SagaErr.PaymentFailedRolledBack("card_declined"))
+    expect_called(Inventory.release, times: 1)
+  }
+}

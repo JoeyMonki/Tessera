@@ -1,0 +1,211 @@
+# Tessera
+
+**An AI-First Programming Language, Verifier, LSP & MCP Toolchain**
+
+English | [简体中文](README_zh.md)
+
+> **Humans define intent & boundaries. AI writes implementations. The compiler is the absolute judge.**
+>
+> *Proves, fuzzes, slices, atomically edits, and compiles to zero-dependency TypeScript — built in pure Rust with zero external dependencies.*
+
+---
+
+## Why Tessera?
+
+Mainstream languages were designed around human keystrokes, implicit conventions, and line-oriented text files. Coding agents fail in predictable ways on them: swapped positional arguments, forgotten `await`, silent side effects on error paths, non-exhaustive branches, and attention dilution across giant files.
+
+**Tessera v1.0** is engineered from first principles for **AI coding agents and human collaborative auditing**:
+
+* **One binary, zero dependencies**: The compiler, Tier 2 interval prover, deterministic sandbox, property fuzzer, TypeScript backend, LSP 3.17 server, and MCP server are all implemented in **pure Rust (`std` only)** for single-binary builds and sub-millisecond feedback.
+* **Tile-first semantics on Git-friendly files**: Every top-level definition (`type`, `effect`, `fn`) is indexed as a content-addressed **Tile** split into a **Shell** (`@intent`, signature, `uses`, `requires`, `ensures`) and a **Core** (body + inline `tests`). Agents read minimal Shell-only context slices; humans audit collapsed Shells while the compiler enforces every Core.
+* **Zero cold-start friction**: The entire language specification ([docs/SPEC.md](docs/SPEC.md)) fits in **under 4,000 tokens**, ready to drop into any LLM system prompt, and exports a full LL(1) GGML GBNF grammar for constrained decoding.
+
+---
+
+## At a Glance
+
+```tessera
+module billing.refund
+
+pub type OrderId = newtype String where len(self) > 0
+
+pub effect Db {
+  get_order(id: OrderId) -> Result<Order, String>
+  record_refund(order_id: OrderId, amount_cents: Int, tx_id: TxId) -> Result<Unit, String>
+}
+
+pub effect PaymentGateway {
+  refund(charge_id: ChargeId, amount_cents: Int) -> Result<TxId, String>
+}
+
+@intent "Execute a partial or full refund; never pollute the ledger on failure"
+pub fn refund_order(
+  order_id: OrderId,
+  amount_cents: Int where amount_cents > 0,
+) -> Result<RefundReceipt, RefundError>
+  uses [Db.get_order, Db.record_refund, PaymentGateway.refund]
+  ensures(res) {
+    match res {
+      Ok(r) => r.refunded_cents == amount_cents
+               and called(PaymentGateway.refund)
+               and called(Db.record_refund),
+      Err(_) => not called(Db.record_refund),
+    }
+  }
+{
+  let order = Db.get_order(order_id) ...
+  let tx_id = PaymentGateway.refund(charge_id: order.charge_id, amount_cents: amount_cents) ...
+  Db.record_refund(order_id: order_id, amount_cents: amount_cents, tx_id: tx_id) ...
+  return Ok(RefundReceipt { tx_id: tx_id, refunded_cents: amount_cents, remaining_cents: remaining })
+}
+tests {
+  case "gateway failure never writes a refund record" {
+    mock Db.get_order => Ok(paid_order)
+    mock PaymentGateway.refund => Err("declined")
+    expect Result.is_err(refund_order(order_id: oid, amount_cents: 500))
+    expect_not_called(Db.record_refund)
+  }
+}
+```
+
+If an agent accidentally writes to `Db.record_refund` *before* calling `PaymentGateway.refund`, `tessera check` rejects it statically with `E0401_STATIC_EFFECT_CONTRACT_VIOLATION` before a single test even runs.
+
+---
+
+## v1.0 Feature Matrix
+
+### 1. Language Core
+* **Nominal Types & True Generics**: Nominal `newtype` with `where` refinements, immutable `record` with invariants and `with` copy-updates, algebraic `enum`, and full user-defined generics across `record`, `enum`, and `fn` (e.g. `Page<T>`, `Envelope<T, E>`, `make_page<T>`).
+* **Pure Lambdas & Higher-Order Combinators**: Unambiguous LL(1) `fn(x) => expr` and `Fn(A) -> B` function types with bidirectional inference; rich prelude covering `List` (`map`, `filter`, `fold`, `any`, `all`, `find`, `join`, `push`, `get`, `slice`, `reverse`, `range`, `contains`, `concat`), `Option`, `Result`, and Unicode-aware `String` helpers.
+* **Immutable Value-Semantic `Map<K, V>`**: `Map.empty / set / get / has / remove / len / keys / values`, supporting nominal newtypes (such as `Sku`) as keys while preserving strict value semantics in compiled TypeScript.
+* **Mandatory Named Arguments (`E0205`) & Exhaustive `match` (`E0208`)**: Any call with 2+ arguments must name every parameter, eliminating swapped arguments and unhandled enum variants.
+* **Zero Function Coloring & Fine-Grained Effects (`uses [...]`)**: No `async`/`await` coloring — source code reads synchronously while structured concurrency uses `parallel { ... }`. Every external capability is declared per operation; calling an undeclared effect fails with `E0301`.
+* **Multi-File Modules & `tessera.toml`**: Explicit `import` declarations (no wildcards), `pub` visibility checking (`E0210`), cycle detection (`E0213`), and `tessera init` scaffolding.
+
+### 2. Three-Tier Verification Engine
+* **Tier 1 — Static Checker ([src/checker.rs](src/checker.rs))**: Nominal type checking, generic instantiation, named-argument enforcement, exhaustiveness checking, transitive `uses` effect propagation, and static error-path effect-contract analysis (`E0401`).
+* **Tier 2 — Static Interval & Relational Prover ([src/prover.rs](src/prover.rs))**: Tracks `where`, `requires`, and `if` guard constraints to statically catch unguarded integer division/modulo by zero (`E0410`) and provably false postconditions (`E0411`), emitting machine-readable proof certificates via `tessera prove`.
+* **Tier 3 — Deterministic Sandbox & Property Fuzzer ([src/eval.rs](src/eval.rs))**: Overflow-checked arithmetic, inline `tests { case ... property ... }`, deterministic `mock` interception, trace assertions (`called(...)`, `call_count(...)`), and automatic counterexample shrinking (`E0502`).
+
+### 3. Dual Toolchain: AI-Native & Human-Friendly
+* **For Coding Agents**:
+  * **`tessera mcp` ([src/mcp.rs](src/mcp.rs))**: Native stdio JSON-RPC 2.0 **MCP Server** exposing 8 tools: `tessera_spec`, `tessera_index`, `tessera_context`, `tessera_check`, `tessera_test`, `tessera_edit_tile`, `tessera_audit`, and `tessera_build_ts`.
+  * **`tessera context` ([src/context.rs](src/context.rs))**: Minimal semantic slicing — feeds only the target Tile plus Shell-only signatures of cross-file dependencies and upstream blast radius.
+  * **`tessera edit` / `delete-tile` ([src/editor.rs](src/editor.rs))**: Atomic Tile-level edits with auto-formatting, in-memory full-project re-verification, automatic rollback on failure, and `kv_cache_preserved` reporting.
+  * **`tessera grammar` ([src/gbnf.rs](src/gbnf.rs))**: Exports complete LL(1) GGML GBNF and EBNF grammars for constrained decoding.
+* **For Humans & Production**:
+  * **`tessera audit`**: Collapses all implementation bodies so reviewers audit only `@intent`, signatures, `uses`, and `ensures` contracts.
+  * **`tessera lsp` ([src/lsp.rs](src/lsp.rs)) & VSCode Extension ([editors/vscode-tessera/](editors/vscode-tessera/))**: LSP 3.17 server with live diagnostics, Shell/contract hover previews, cross-file go-to-definition, document symbols, and canonical formatting.
+  * **`tessera build --target ts [--contracts]` ([src/codegen_ts.rs](src/codegen_ts.rs)) + Runtime Adapters ([runtime/ts/adapters.ts](runtime/ts/adapters.ts))**: Compiles to clean multi-file ESM TypeScript runnable on Bun or Node, lowering `parallel` to `Promise.all` and optionally emitting runtime `ensures` assertions.
+
+---
+
+## Benchmarks & Verification Suite
+
+Measured with the v1.0 release binary on the multi-file flagship project [examples/order_hub/](examples/order_hub/) (3 modules, 15 Tiles, covering generics `Page<T>` / `Envelope<T, E>`, lambdas, `Map<Sku, Int>`, `parallel` concurrency, and property fuzzing):
+
+| Metric | Result |
+| :--- | :--- |
+| Load + Parse | **`0.69 ms`** |
+| Tier 1 + Tier 2 Static Check & Proof | **`0.47 ms`** |
+| Tier 3 Deterministic Sandbox + Property Fuzz | **`1.30 ms`** |
+| Average LLM Context Reduction (`tessera context`) | **`80.9%`** (up to **`93.5%`** on pure rules) |
+
+Comprehensive test & conformance verification (`cargo test`):
+* **53/53 tests passing** across 5 test suites ([tests/](tests/)).
+* **45 benchmarks** ([benchmarks/](benchmarks/)) covering classic algorithms, data structures, JSON parsing, a functional interpreter, N-body float physics, Exercism canonical suites, Unicode/CJK/emoji handling, and higher-order effects — all verified with **Rust sandbox ↔ compiled TypeScript (Bun) differential parity**.
+* **Prover Soundness Fuzzer**: 150 randomly generated functions verifying zero false proofs.
+* **Tessera-Smith Differential Fuzzers**: 220 randomly generated single- and multi-type programs checking sandbox/TS execution parity and formatter idempotence.
+* **GBNF Conformance**: Every benchmark and golden example validated against the exported grammar.
+
+---
+
+## Quick Start
+
+### Build & Run Tests
+
+```bash
+# Build single static v1.0 release binary (zero external crate dependencies)
+cargo build --release
+
+# Run full test, soundness, and differential-fuzzing suite
+cargo test
+```
+
+### CLI Walkthrough
+
+```bash
+# Scaffold a ready-to-run Tessera project (includes tessera.toml and .mcp.json)
+tessera init my_shop
+
+# Static verification / deterministic tests / Tier 2 proof certificates / benchmarks
+tessera check   examples/order_hub --format json
+tessera test    examples/order_hub
+tessera prove   examples/order_hub
+tessera bench   examples/order_hub
+
+# Semantic graph index / minimal context slice / human audit view / atomic Tile edit
+tessera index   examples/order_hub --write
+tessera context examples/order_hub hub.checkout::checkout_cart
+tessera audit   examples/order_hub
+tessera edit    examples/order_hub/src/pricing.tsr make_page --file snippet.tsr --project examples/order_hub
+
+# Compile to multi-file ESM TypeScript (reads emit_contracts from tessera.toml)
+tessera build   examples/order_hub --target ts -o dist/
+
+# Export constrained-decoding grammar / launch LSP / launch MCP server
+tessera grammar --format gbnf
+tessera lsp     --root examples/order_hub/src
+tessera mcp     --root examples/order_hub
+```
+
+---
+
+## Coding Agent (MCP) & IDE Integration
+
+### MCP Configuration (Claude Code / Cursor / Windsurf / Antigravity)
+
+Add the built `tessera` binary to your `PATH` (or reference its path directly) and configure `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tessera": {
+      "command": "tessera",
+      "args": ["mcp", "--root", "."]
+    }
+  }
+}
+```
+
+### VSCode Extension & LSP
+
+Copy [editors/vscode-tessera/](editors/vscode-tessera/) into your extensions folder (`~/.vscode/extensions/tessera-lang-1.0.0`) and reload the window for `.tsr` syntax highlighting and bracket/comment support, then pair with `tessera lsp --root <project-src>`.
+
+---
+
+## Project Layout
+
+```text
+.
+├── src/                      # Pure-Rust compiler, prover, sandbox, TS codegen, LSP & MCP
+├── tests/                    # Integration, edge-case, soundness, conformance & differential fuzzers
+├── benchmarks/               # 45 canonical & stress benchmarks (01..45)
+├── examples/
+│   ├── 01_refund_order.tsr   # Golden single-file examples
+│   ├── bad/                  # 7 negative examples showcasing static & fuzz diagnostics
+│   ├── ledger_app/           # Multi-file double-entry ledger project
+│   └── order_hub/            # Flagship multi-file e-commerce project with tessera.toml
+├── runtime/ts/adapters.ts    # Zero-dependency TypeScript capability adapters (Clock, KV, HTTP, Bus)
+├── editors/vscode-tessera/   # VSCode TextMate grammar & language configuration
+└── docs/
+    ├── SPEC.md               # Complete <4,000-token Language Specification (AI Driver Manual)
+    └── DESIGN.md             # Architecture & first-principles design decisions
+```
+
+---
+
+## Documentation
+
+* **[Language Specification (SPEC.md)](docs/SPEC.md)** — Complete grammar, types, effects, contracts, prelude, and JSON diagnostic schema in under 4,000 tokens.
+* **[Architecture & Design Decisions (DESIGN.md)](docs/DESIGN.md)** — Deep dive into Tile-first architecture, verification tiers, and cold-start mitigation.
